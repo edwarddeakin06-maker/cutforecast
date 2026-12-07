@@ -63,6 +63,11 @@ export function ScaleProgress({ imperial, estimate }: {
       setMessage(input.trim() ? "No weigh-in found. Copy the email body including the Date and Weight lines, then paste it in the box below." : "Safari returned no text. Touch and hold the box below, then tap Paste.");
       return;
     }
+    const profileNames = new Set([...readings, ...entries].flatMap(entry => entry.userName ? [entry.userName.toLowerCase()] : []));
+    if (profileNames.size > 1) {
+      setMessage("These readings contain different INSMART names. Copy one person’s readings that match the history saved in this browser.");
+      return;
+    }
     setReview({ entries: mergeReadings([], entries), skipped });
   }
 
@@ -83,6 +88,15 @@ export function ScaleProgress({ imperial, estimate }: {
   const weightUnit = imperial ? "lb" : "kg";
   const toDisplay = (value: number, type: typeof metric) =>
     imperial && (type === "weight" || type === "muscle") ? value / KG_PER_POUND : value;
+  function measurementCards(item: Reading) {
+    return [
+      ["Weight", toDisplay(item.weight, "weight").toFixed(1) + " " + weightUnit],
+      ["BMI", item.bmi?.toString()],
+      ["Body fat", item.fat === undefined ? undefined : item.fat + "%"],
+      ["Muscle mass", item.muscle === undefined ? undefined : toDisplay(item.muscle, "muscle").toFixed(1) + " " + weightUnit],
+      ["Body type", item.bodyType],
+    ];
+  }
   const metrics = { weight: "Weight", fat: "Body fat", muscle: "Muscle mass", water: "Body water", bmi: "BMI" };
   const unit = metric === "weight" || metric === "muscle" ? weightUnit : metric === "bmi" ? "" : "%";
   const data = daily.map(item => {
@@ -145,8 +159,13 @@ export function ScaleProgress({ imperial, estimate }: {
           <p className="mt-1 text-sm text-zinc-300">{review.entries.length} measurement(s) ready. Latest: {review.entries.at(-1)?.date.slice(0, 10)}.
             {review.skipped ? " " + review.skipped + " invalid record(s) skipped." : ""}
           </p>
-          <ul className="mt-2 text-sm text-zinc-300">
-            {review.entries.slice(-3).reverse().map(item => <li key={item.date}>{item.date.slice(0, 10)} · {toDisplay(item.weight, "weight").toFixed(1)} {weightUnit}{item.fat != null ? " · " + item.fat + "% body fat" : ""}</li>)}
+          <ul className="mt-3 divide-y divide-zinc-700 text-sm text-zinc-300">
+            {review.entries.slice(-3).reverse().map(item => (
+              <li key={item.date} className="py-2">
+                <p className="font-medium text-white">{item.userName ? item.userName + " · " : ""}<time dateTime={item.date}>{dayjs(item.date).format("D MMM YYYY, HH:mm")}</time></p>
+                <p>{measurementCards(item).flatMap(([label, value]) => value === undefined ? [] : [label + " " + value]).join(" · ")}</p>
+              </li>
+            ))}
           </ul>
           <div className="mt-3 flex gap-3">
             <button type="button" className={buttonClass} onClick={acceptReadings}>Use readings</button>
@@ -173,8 +192,9 @@ export function ScaleProgress({ imperial, estimate }: {
         <>
           <div className="mt-5 flex flex-wrap items-end justify-between gap-3">
             <div>
-              <p className="text-sm text-zinc-400">Latest reading · {latest.date.slice(0, 10)}</p>
-              <p className="text-lg font-semibold">{toDisplay(latest.weight, "weight").toFixed(1)} {weightUnit}{latest.fat !== undefined && ` · ${latest.fat}% body fat`}</p>
+              <p className="text-sm text-zinc-400">Latest scale reading</p>
+              {latest.userName && <p className="text-lg font-semibold">{latest.userName}</p>}
+              <time dateTime={latest.date} className="text-sm text-zinc-300">{dayjs(latest.date).format("D MMM YYYY, HH:mm")}</time>
             </div>
             <label className="grid gap-1 text-xs text-zinc-300">Chart measurement
               <select className={inputClass} value={metric} onChange={event => setMetric(event.target.value as typeof metric)}>
@@ -182,6 +202,15 @@ export function ScaleProgress({ imperial, estimate }: {
               </select>
             </label>
           </div>
+          <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            {measurementCards(latest).map(([label, value]) => (
+              <div key={label} className="rounded-lg border border-zinc-700 bg-zinc-950 p-3">
+                <dt className="text-xs text-zinc-400">{label}</dt>
+                <dd className="mt-1 break-words font-semibold text-white">{value ?? "—"}</dd>
+              </div>
+            ))}
+          </dl>
+          {latest.bodyType && <p className="mt-2 text-xs text-zinc-400">Body type is the label supplied by INSMART for this reading.</p>}
           {data.some(value => value !== null) ? (
             <div className="mt-4 h-56">
               <Line aria-label={`${metrics[metric]} history`} role="img" data={{
@@ -219,7 +248,7 @@ export function ScaleProgress({ imperial, estimate }: {
                   {item.fat !== undefined && ` · body fat ${item.fat}%`}
                   {item.muscle !== undefined && ` · muscle ${toDisplay(item.muscle, "muscle").toFixed(1)} ${weightUnit}`}
                   {item.water !== undefined && ` · water ${item.water}%`}
-                  {item.bmi !== undefined && ` · BMI ${item.bmi}`}
+                  {item.bmi !== undefined && ` · BMI ${item.bmi}`}{item.bodyType && " · " + item.bodyType}
                 </li>
               ))}
             </ul>

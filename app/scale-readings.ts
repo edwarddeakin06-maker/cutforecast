@@ -7,12 +7,23 @@ export type Reading = {
   muscle?: number;
   water?: number;
   bmi?: number;
+  userName?: string;
+  bodyType?: string;
 };
 
 export const READING_LIMIT = 4000;
 
 function normaliseDate(input: string) {
-  const text = input.trim();
+  const months = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+  const text = input.trim()
+    .replace(/^(?:[a-z]{3,9},?\s+)?(\d{1,2})\s+([a-z]{3,9})\s+(\d{4})\b/i, (date, day, month, year) => {
+      const index = months.indexOf(month.slice(0, 3).toLowerCase());
+      return index < 0 ? date : [year, index + 1, day].join("-");
+    })
+    .replace(/^(?:[a-z]{3,9},?\s+)?([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\b/i, (date, month, day, year) => {
+      const index = months.indexOf(month.slice(0, 3).toLowerCase());
+      return index < 0 ? date : [year, index + 1, day].join("-");
+    });
   const yearFirst = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/.exec(text);
   const dayFirst = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/.exec(text);
   const match = yearFirst ?? dayFirst;
@@ -45,6 +56,10 @@ function valueInRange(input: string | undefined, min: number, max: number, multi
   if (!match) return undefined;
   const value = Number(match[1].replace(",", ".")) * multiplier;
   return value >= min && value <= max ? Math.round(value * 100) / 100 : undefined;
+}
+
+function readLabel(value: string | undefined) {
+  return value?.replace(/\s+/g, " ").trim().slice(0, 80) || undefined;
 }
 
 function measurement(dateText: string, weightText: string, unit: string, fat?: string, muscle?: string, water?: string, bmi?: string): Reading | null {
@@ -120,16 +135,17 @@ export function parseReadings(text: string) {
   const entries: Reading[] = [];
   let skipped = 0;
 
-  const labels = /(?:^|[\s;])((?:measurement\s+)?date(?:\s*(?:and|&|\/)\s*time)?|measurement\s+time|time|(?:body\s+)?weight(?:\s*\((?:kg|lbs?|st)\))?|fat\s+rate|body\s+fat(?:\s+(?:rate|percentage)|\s*%)?|muscle\s+mass|body\s+water|BMI|user\s*name|visceral\s+fat|bone\s+mass|BMR|protein|standard\s+weight|lean\s+body\s+mass|body\s+type|subcutaneous\s+fat|obesity\s+levels?)\s*:/gi;
+  const labels = /(?:^|[\s;])((?:measurement\s+)?date(?:\s*(?:and|&|\/)\s*time)?|measurement\s+time|time|(?:body\s+)?weight(?:\s*\((?:kg|lbs?|st)\))?|fat\s+rate|body\s+fat(?:\s+(?:rate|percentage)|\s*%)?|mus(?:cle|lce)\s+mass|body\s+water|BMI|user\s*name|visceral\s+fat|bone\s+mass|BMR|protein|standard\s+weight|lean\s+body\s+mass|body\s+type|subcutaneous\s+fat|obesity\s+levels?)\s*:/gi;
   const fields = Array.from(cleanText.matchAll(labels));
   if (fields.some(field => /^(?:measurement\s+)?(?:date|time)\b/i.test(field[1]))) {
     let record = new Map<string, string>();
     let weightUnit = "";
+    let userName: string | undefined;
     function appendRecord() {
       if (!record.has("date") && !record.has("weight")) return;
       const entry = measurement(record.get("date") ?? "", record.get("weight") ?? "", weightUnit,
         record.get("fat"), record.get("muscle mass"), record.get("body water"), record.get("bmi"));
-      if (entry) entries.push(entry); else skipped++;
+      if (entry) entries.push({ ...entry, userName, bodyType: readLabel(record.get("body type")) }); else skipped++;
       record = new Map();
       weightUnit = "";
     }
@@ -139,6 +155,7 @@ export function parseReadings(text: string) {
       const key = field[1].toLowerCase().trim().replace(/\s+/g, " ");
       if (key === "username" || key === "user name") {
         appendRecord();
+        userName = readLabel(value);
       } else if (/^(?:measurement )?(?:date|time)\b/.test(key)) {
         if (/^(?:measurement )?time$/.test(key) && record.has("date") && /^\d{1,2}:\d{2}/.test(value)) {
           record.set("date", record.get("date") + " " + value);
@@ -152,7 +169,7 @@ export function parseReadings(text: string) {
       } else if (/^(?:fat rate|body fat)/.test(key)) {
         record.set("fat", value);
       } else {
-        record.set(key, value);
+        record.set(key === "muslce mass" ? "muscle mass" : key, value);
       }
     }
     appendRecord();
@@ -181,13 +198,15 @@ export function parseReadings(text: string) {
     const muscle = columns.findIndex(value => /^muscle mass\b/.test(value));
     const water = columns.findIndex(value => /^body water\b/.test(value));
     const bmi = columns.findIndex(value => /^bmi\b/.test(value));
+    const name = columns.findIndex(value => /^(?:user ?name|name)$/.test(value));
+    const bodyType = columns.findIndex(value => /^body type\b/.test(value));
     const unit = /\b(?:lb|lbs|pounds?)\b/.test(columns[weight]) ? "lb" : /\bst\b/.test(columns[weight]) ? "st" : "kg";
     for (const line of lines.slice(header + 1)) {
       if (!line.trim()) continue;
       const row = cells(line);
       const muscleText = muscle >= 0 && /\blbs?\b/.test(columns[muscle]) ? row[muscle] + " lb" : row[muscle];
       const entry = measurement(row[date] ?? "", row[weight] ?? "", unit, row[fat], muscleText, row[water], row[bmi]);
-      if (entry) entries.push(entry); else skipped++;
+      if (entry) entries.push({ ...entry, userName: readLabel(row[name]), bodyType: readLabel(row[bodyType]) }); else skipped++;
     }
   }
 
@@ -204,6 +223,8 @@ export function mergeReadings(previous: Reading[], incoming: Reading[]) {
       muscle: entry.muscle ?? prior.muscle,
       water: entry.water ?? prior.water,
       bmi: entry.bmi ?? prior.bmi,
+      userName: entry.userName ?? prior.userName,
+      bodyType: entry.bodyType ?? prior.bodyType,
     } : entry);
   }
   return Array.from(readings.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-READING_LIMIT);
