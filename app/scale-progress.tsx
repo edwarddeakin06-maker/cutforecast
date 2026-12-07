@@ -17,6 +17,8 @@ export function ScaleProgress({ imperial, estimate }: {
   estimate: (weight: number, bodyFat?: number) => Targets | null;
 }) {
   const manualImport = useRef<HTMLDetailsElement>(null);
+  const pasteAttempt = useRef(0);
+  const [pasting, setPasting] = useState(false);
   const [readings, setReadings] = useState<Reading[]>([]);
   const [text, setText] = useState("");
   const [message, setMessage] = useState("");
@@ -50,7 +52,8 @@ export function ScaleProgress({ imperial, estimate }: {
     }
     const { entries, skipped } = parseReadings(input);
     if (!entries.length) {
-      setMessage("No readings found. Paste the INSMART text export, or use a CSV with Date and Weight columns. Dates should use YYYY-MM-DD.");
+      if (manualImport.current) manualImport.current.open = true;
+      setMessage(input.trim() ? "No weigh-in found. Copy the email body including the Date and Weight lines, then paste it in the box below." : "Safari returned no text. Touch and hold the box below, then tap Paste.");
       return;
     }
     setReview({ entries: mergeReadings([], entries), skipped });
@@ -85,19 +88,45 @@ export function ScaleProgress({ imperial, estimate }: {
       <h2 className="text-xl font-semibold">Scale progress</h2>
       <p className="mt-2 max-w-2xl text-sm text-zinc-300">Copy the weigh-in text from INSMART Health, then paste it here to update your progress.</p>
       <div className="mt-4 flex flex-wrap items-center gap-3">
-        <button type="button" className={buttonClass} onClick={async () => {
-          try { previewText(await navigator.clipboard.readText()); }
-          catch {
+        <button type="button" className={buttonClass} disabled={pasting} onClick={async () => {
+          const attempt = ++pasteAttempt.current;
+          setPasting(true);
+          setMessage("Waiting for Safari to paste the readings…");
+          const timeout = window.setTimeout(() => {
+            if (attempt !== pasteAttempt.current) return;
+            pasteAttempt.current++;
+            setPasting(false);
             if (manualImport.current) manualImport.current.open = true;
-            setMessage("Touch and hold the text box, tap Paste, then tap Preview readings.");
+            setMessage("Safari did not return text. Touch and hold the box below, then tap Paste.");
+          }, 12000);
+          try {
+            const clipboardText = await navigator.clipboard.readText();
+            if (attempt === pasteAttempt.current) previewText(clipboardText);
+          } catch {
+            if (attempt === pasteAttempt.current) {
+              if (manualImport.current) manualImport.current.open = true;
+              setMessage("Touch and hold the box below, then tap Paste.");
+            }
+          } finally {
+            window.clearTimeout(timeout);
+            if (attempt === pasteAttempt.current) setPasting(false);
           }
-        }}>Paste readings</button>
+        }}>{pasting ? "Waiting for paste…" : "Paste readings"}</button>
         <Link href="/iphone-scale-setup" className="text-sm text-sky-300 underline">iPhone instructions</Link>
       </div>
+      <p role="status" className="mt-3 text-sm text-sky-200">{message}</p>
       <details ref={manualImport} className="mt-4 rounded-xl border border-zinc-700 p-3">
         <summary className="cursor-pointer font-semibold">Paste manually or import a file</summary>
         <label className="mt-4 block text-sm font-medium" htmlFor="scale-text">INSMART export text</label>
-        <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} />
+        <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} onPaste={event => {
+          const value = event.clipboardData.getData("text/plain");
+          if (!value || value.length > 2_000_000) return;
+          event.preventDefault();
+          pasteAttempt.current++;
+          setPasting(false);
+          setText(value);
+          previewText(value);
+        }} />
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <button type="button" className={buttonClass} disabled={!text.trim()} onClick={() => previewText(text)}>Preview readings</button>
           <label className="text-sm text-zinc-300">Import a text or CSV file
@@ -127,7 +156,6 @@ export function ScaleProgress({ imperial, estimate }: {
           </div>
         </div>
       )}
-      {message && <p role="status" className="mt-3 text-sm text-sky-200">{message}</p>}
       {latest && (
         <>
           <div className="mt-5 flex flex-wrap items-end justify-between gap-3">

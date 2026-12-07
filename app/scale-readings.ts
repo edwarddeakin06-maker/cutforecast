@@ -93,13 +93,15 @@ function shortcutReadings(lines: string[]) {
 
 /** Parse a labelled INSMART text export or a CSV/TSV with readable column names. */
 export function parseReadings(text: string) {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const cleanText = text.replace(/[\u200B\u200E\u200F\uFEFF]/g, "").replace(/\r\n?|\u2028|\u2029/g, "\n")
+    .replace(/^[ \t]*(?:>[ \t]*)+/gm, "").replaceAll("：", ":");
+  const lines = cleanText.split("\n");
   if (lines.some(line => /^\s*[WF]\|/.test(line))) return shortcutReadings(lines);
   const entries: Reading[] = [];
   let skipped = 0;
 
   if (lines.some(line => /^\s*(date|time)\s*:/i.test(line))) {
-    const chunks = text.split(/(?:^|\r?\n)(?=\s*(?:date|time)\s*:)/i);
+    const chunks = cleanText.split(/(?:^|\r?\n)(?=\s*(?:date|time)\s*:)/i);
     for (const chunk of chunks) {
       const fields = new Map(Array.from(chunk.matchAll(/^\s*([^:\r\n]+):[ \t]*(.+)$/gm), match => [match[1].trim().toLowerCase(), match[2].trim()]));
       if (!fields.has("date") && !fields.has("time")) continue;
