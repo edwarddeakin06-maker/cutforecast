@@ -18,6 +18,7 @@ export function ScaleProgress({ imperial, estimate }: {
 }) {
   const manualImport = useRef<HTMLDetailsElement>(null);
   const pasteAttempt = useRef(0);
+  const previewPanel = useRef<HTMLDivElement>(null);
   const [pasting, setPasting] = useState(false);
   const [readings, setReadings] = useState<Reading[]>([]);
   const [text, setText] = useState("");
@@ -32,6 +33,12 @@ export function ScaleProgress({ imperial, estimate }: {
       if (Array.isArray(saved)) setReadings(saved);
     } catch { /* The import is usable when storage is blocked. */ }
   }, []);
+
+  useEffect(() => {
+    if (!review) return;
+    previewPanel.current?.focus({ preventScroll: true });
+    previewPanel.current?.scrollIntoView({ block: "nearest" });
+  }, [review]);
 
   function save(items: Reading[]) {
     setReadings(items);
@@ -116,9 +123,9 @@ export function ScaleProgress({ imperial, estimate }: {
       </div>
       <p role="status" className="mt-3 text-sm text-sky-200">{message}</p>
       <details ref={manualImport} className="mt-4 rounded-xl border border-zinc-700 p-3">
-        <summary className="cursor-pointer font-semibold">Paste manually or import a file</summary>
+        <summary className="cursor-pointer font-semibold">Paste into a text box</summary>
         <label className="mt-4 block text-sm font-medium" htmlFor="scale-text">INSMART export text</label>
-        <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} onPaste={event => {
+        <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => { setText(event.target.value); setReview(null); setMessage(""); }} onPaste={event => {
           const value = event.clipboardData.getData("text/plain");
           if (!value || value.length > 2_000_000) return;
           event.preventDefault();
@@ -129,20 +136,11 @@ export function ScaleProgress({ imperial, estimate }: {
         }} />
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <button type="button" className={buttonClass} disabled={!text.trim()} onClick={() => previewText(text)}>Preview readings</button>
-          <label className="text-sm text-zinc-300">Import a text or CSV file
-            <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" className="mt-1 block max-w-full text-xs" onChange={async event => {
-              const file = event.target.files?.[0];
-              event.target.value = "";
-              if (!file) return;
-              if (file.size > 2_000_000) return setMessage("Choose a smaller text or CSV export (up to 2 MB).");
-              try { previewText(await file.text()); }
-              catch { setMessage("This file could not be read. Try pasting its text instead."); }
-            }} />
-          </label>
+
         </div>
       </details>
       {review && (
-        <div className="mt-4 rounded-xl border border-sky-400/35 p-4" aria-label="Review scale readings">
+        <div ref={previewPanel} tabIndex={-1} className="mt-4 rounded-xl border border-sky-400/35 p-4" aria-label="Review scale readings">
           <h3 className="font-semibold">Use these readings?</h3>
           <p className="mt-1 text-sm text-zinc-300">{review.entries.length} measurement(s) ready. Latest: {review.entries.at(-1)?.date.slice(0, 10)}.
             {review.skipped ? " " + review.skipped + " invalid record(s) skipped." : ""}
@@ -156,6 +154,21 @@ export function ScaleProgress({ imperial, estimate }: {
           </div>
         </div>
       )}
+      <details className="mt-4 rounded-xl border border-zinc-700 p-3">
+        <summary className="cursor-pointer text-sm font-medium text-zinc-300">Upload a file instead</summary>
+        <div className="mt-2">
+          <label className="text-sm text-zinc-300">Import a text or CSV file
+            <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" className="mt-1 block max-w-full text-xs" onChange={async event => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              if (file.size > 2_000_000) return setMessage("Choose a smaller text or CSV export (up to 2 MB).");
+              try { previewText(await file.text()); }
+              catch { setMessage("This file could not be read. Try pasting its text instead."); }
+            }} />
+          </label>
+        </div>
+      </details>
       {latest && (
         <>
           <div className="mt-5 flex flex-wrap items-end justify-between gap-3">
