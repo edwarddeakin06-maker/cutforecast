@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { MIN_FORECAST_CALORIES, MAX_FORECAST_WEEKS } from "./forecast";
 
 type ToolShellProps = {
   eyebrow: string;
@@ -305,7 +306,7 @@ export function CalorieDeficitCalculator() {
     const a = Number(age);
     const h = unit === "metric" ? Number(height) : Number(height) * 2.54;
     const w = unit === "metric" ? Number(weight) : Number(weight) * 0.453592;
-    if (a < 16 || a > 100 || h < 120 || h > 240 || w < 35 || w > 350) {
+    if (![a,h,w].every(Number.isFinite) || a < 18 || a > 100 || h < 120 || h > 240 || w < 35 || w > 350) {
       setError(
         "Enter a realistic age, height, and weight to calculate your target.",
       );
@@ -314,6 +315,11 @@ export function CalorieDeficitCalculator() {
     const bmr = 10 * w + 6.25 * h - 5 * a + (sex === "male" ? 5 : -161);
     const maintenance = Math.round(bmr * Number(activity));
     const deficit = Math.round((Number(rate) * 7700) / 7);
+    if (maintenance - deficit < MIN_FORECAST_CALORIES) {
+      setResult(null);
+      setError("This pace is below the supported calorie range. Choose a slower rate.");
+      return;
+    }
     setResult({ maintenance, calories: maintenance - deficit, deficit });
     setError("");
   };
@@ -345,7 +351,7 @@ export function CalorieDeficitCalculator() {
             value={age}
             onChange={setAge}
             placeholder="e.g. 30"
-            min={16}
+            min={18}
           />
           <NumberField
             label={`Height (${unit === "metric" ? "cm" : "in"})`}
@@ -453,13 +459,19 @@ export function WeightLossTimelineCalculator() {
   const goalKg = unit === "metric" ? Number(goal) : Number(goal) * 0.453592;
   const calculate = () => {
     const r = Number(rate);
-    if (startKg < 35 || goalKg < 35 || goalKg >= startKg || r <= 0) {
+    if (![startKg,goalKg,r].every(Number.isFinite) || startKg < 35 || goalKg < 35 || goalKg >= startKg || r <= 0) {
       setError(
         "Enter a current weight above your goal weight, plus a weekly loss rate.",
       );
       return;
     }
     const estimatedWeeks = Math.ceil((startKg - goalKg) / r);
+    if (estimatedWeeks > MAX_FORECAST_WEEKS) {
+      setWeeks(null);
+      setGoalDate(null);
+      setError("The estimate is outside the supported forecast range.");
+      return;
+    }
     setWeeks(estimatedWeeks);
     setGoalDate(
       new Date(

@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, useRef, useEffect } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import type { User } from "@supabase/supabase-js";
 import { supabase } from "./supabase";
 import { Line } from "react-chartjs-2";
@@ -17,6 +17,7 @@ import {
   type Plugin,
 } from "chart.js";
 import dayjs from "dayjs";
+import { estimateMaintenance, forecastMilestones, generateTrend, KG_PER_POUND, MAX_FORECAST_WEEKS, MIN_FORECAST_CALORIES, validateTarget } from "./forecast";
 
 ChartJS.register(
   CategoryScale,
@@ -95,87 +96,10 @@ type AnalyticsWindow = Window & {
   gtag?: (command: "event", eventName: string, parameters?: Record<string, string | number | boolean>) => void;
 };
 
-const generateTrend = (
-  startWeight: number,
-  targetWeight: number,
-  weeks: number,
-  bodyFatPercent: number,
-  startingCut: boolean
-) => {
-
-  const arr: number[] = [];
-
-  let weight = startWeight;
-  let waterOffset = 0;
-
-  for (let i = 0; i < weeks; i++) {
-
-    const progress = i / weeks;
-    // NEAT suppression (people unconsciously move less during a diet)
-const neatSuppression = Math.min(progress * 180, 120);
-    // metabolic adaptation (up to ~15%)
-    const adaptation = 1 - progress * 0.15;
-
-    // smaller body burns fewer calories
-    const bodyWeightEffect = weight / startWeight;
-
-    // estimated weekly fat loss
-    // dynamic TDEE reduction as weight drops (~25 kcal per kg lost)
-const weightLost = startWeight - weight;
-const metabolicDrop = Math.min(
-  (weightLost * 25 + neatSuppression * 7) / 7700,
-  0.45
-);
-const leannessPenalty = bodyFatPercent < 18 ? 1 - (18 - bodyFatPercent) * 0.02 : 1;
-let weeklyLoss =
-  ((startWeight - targetWeight) / weeks) *
-  adaptation *
-  bodyWeightEffect *
-  (1 - metabolicDrop) *
-  leannessPenalty;
-
-weeklyLoss = Math.max(weeklyLoss, 0.02);
-
-
-    // realistic fluctuation
-    const fluctuation = (Math.random() - 0.5) * 0.7; // ±0.4 kg random fluctuation
-
-    weight -= weeklyLoss;
-
-    if (startingCut) {
-
-  const bf = bodyFatPercent;
-
-  let waterDrop = 0;
-
-  if (bf > 25) waterDrop = 1.2;
-  else if (bf > 20) waterDrop = 0.9;
-  else if (bf > 15) waterDrop = 0.6;
-  else if (bf > 12) waterDrop = 0.3;
-
-  if (i === 0) weight -= waterDrop;
-  if (i === 1) weight -= waterDrop * 0.4;
-
-}
-
-    // persistent water fluctuation
-const previousOffset = waterOffset;
-
-waterOffset += fluctuation * 0.35;
-waterOffset = Math.max(-1.2, Math.min(1.2, waterOffset));
-
-weight += (waterOffset - previousOffset);
-
-    arr.push(parseFloat(weight.toFixed(1)));
-  }
-
-  return arr;
-};
-
 export default function Home({ embedded = false, goalAmountKg }: { embedded?: boolean; goalAmountKg?: number }) {
   const chartRef = useRef<ChartJS<"line"> | null>(null);
   const dragStartTrendRef = useRef<number[] | null>(null);
-  const dragStartWeeksRef = useRef<number | null>(null);
+  const dragStartDateRef = useRef<string | null>(null);
   const pathname = usePathname();
   const pageCopy = {
     "/body-fat-calculator": {
@@ -196,7 +120,7 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
     },
   }[pathname] ?? {
     title: "Weight Loss Calculator",
-    description: "Predict how long it will take to reach your goal body fat using calorie deficits, training frequency and realistic fat-loss modelling. Drag the graph to simulate cheat days and watch your timeline adjust.",
+    description: "Predict how long it will take to reach your goal body fat using calorie deficits, training frequency and realistic fat-loss modelling. Explore how changes to activity or scale weight could affect your estimated timeline.",
   };
 
   const [weight, setWeight] = useState("");
@@ -243,25 +167,14 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authMessage, setAuthMessage] = useState("");
-  const [cloudReady, setCloudReady] = useState(false);
+  const [cloudReadyFor, setCloudReadyFor] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState("");
   const [shareMessage, setShareMessage] = useState("");
   // 🔥 Default empty graph
   const emptyTrend = Array.from({ length: 8 }, () => 0);
+  const parsedGoalDate = dayjs(goalDate);
+  const startDate = results && parsedGoalDate.isValid() ? parsedGoalDate.subtract(results.weeksToGoal, "week") : dayjs();
   const latestCheckin = checkins[checkins.length - 1];
-  const expectedAtLatestCheckin = latestCheckin && results
-    ? results.trend[Math.min(latestCheckin.week_number, results.trend.length) - 1]
-    : null;
-  const checkinDifference = latestCheckin && expectedAtLatestCheckin !== null
-    ? latestCheckin.weight_kg - expectedAtLatestCheckin
-    : null;
-  const progressStatus = checkinDifference === null
-    ? null
-    : checkinDifference > 0.25
-    ? "Behind forecast"
-    : checkinDifference < -0.25
-    ? "Ahead of forecast"
-    : "On track";
-
   const restorePlan = (data: SavedPlan) => {
     setWeight(data.weight ?? "");
     setBodyFat(data.bodyFat ?? "");
@@ -308,7 +221,7 @@ if (weightUnit === "st") {
   const st = Number(weightSt) || 0;
   const lb = Number(weightLb) || 0;
 
-  w = (st * 14 + lb) * 0.453592;
+  w = (st * 14 + lb) * KG_PER_POUND;
 
 }
 
@@ -323,91 +236,68 @@ if (heightUnit === "ft") {
 }
 
   const currentBodyFat = Number(bodyFat);
-  const targetBodyFatNumber = Number(targetBodyFat) || 12;
+  const targetBodyFatNumber = Number(targetBodyFat);
   const days = Number(trainingDays);
   const a = Number(age);
 
-  if (!w || !h || !a || !sex || !currentBodyFat || Number.isNaN(days)) {
+  if (!w || !h || !a || !sex || !currentBodyFat || trainingDays.trim() === "" || !Number.isInteger(days)) {
     setValidationError("Add your weight, height, body fat, age, sex, and training days to build your plan.");
     return;
   }
 
-  if (w < 35 || w > 350 || h < 120 || h > 240 || a < 16 || a > 100 || days < 0 || days > 7 || currentBodyFat < 3 || currentBodyFat > 70) {
-    setValidationError("Check the values entered. This calculator supports ages 16–100, 0–7 training days, and realistic weight, height, and body-fat ranges.");
+  if (w < 35 || w > 350 || h < 120 || h > 240 || a < 18 || a > 100 || days < 0 || days > 7 || currentBodyFat < 3 || currentBodyFat > 70) {
+    setValidationError("Check the values entered. This calculator supports ages 18–100, 0–7 training days, and realistic weight, height, and body-fat ranges.");
     return;
   }
 
-  if (!goalAmountKg && (targetBodyFatNumber < 4 || targetBodyFatNumber >= currentBodyFat)) {
-    setValidationError("Choose a target body-fat percentage below your current estimate (and at least 4%).");
+  if (!goalAmountKg && (!targetBodyFat.trim() || !Number.isFinite(targetBodyFatNumber) || targetBodyFatNumber >= currentBodyFat)) {
+    setValidationError("Enter a target body-fat percentage below your current estimate.");
     return;
   }
 
-  setValidationError("");
-
-  const bf = Number(bodyFat) / 100;
-  let BMR = 10 * w + 6.25 * h - 5 * a;
-
-if (sex === "male") BMR += 5;
-else BMR -= 161;
-
-let activityMultiplier = 1.2;
-
-if (Number(trainingDays) <= 3) activityMultiplier = 1.375;
-else if (Number(trainingDays) <= 5) activityMultiplier = 1.55;
-else activityMultiplier = 1.725;
-
-let TDEE = BMR * activityMultiplier;
-
-// step calorie burn adjustment
-const stepBurn = ((customSteps || stepTarget || 8000) - 8000) * 0.04;
-TDEE += stepBurn + extraExerciseCalories;
-
-setMaintenanceCalories(Math.round(TDEE));
-
-let dailyDeficit = 500;
-
-if (goalSpeed === "slow") dailyDeficit = 300;
-if (goalSpeed === "aggressive") dailyDeficit = 700;
-
-let steps = 8000;
-
-if (goalSpeed === "slow") steps = 7000;
-if (goalSpeed === "moderate") steps = 9000;
-if (goalSpeed === "aggressive") steps = 11000;
-
-setStepTarget(steps);
-setCustomSteps(steps);
-const LBM = w * (1 - bf);
+  const bf = currentBodyFat / 100;
+  const preferredDeficit = goalSpeed === "slow" ? 300 : goalSpeed === "aggressive" ? 700 : 500;
+  const steps = goalSpeed === "slow" ? 7000 : goalSpeed === "aggressive" ? 11000 : 9000;
+  const TDEE = estimateMaintenance(w, h, a, sex, days, steps, 0);
+  const dailyDeficit = Math.min(preferredDeficit, TDEE - MIN_FORECAST_CALORIES);
+  if (dailyDeficit <= 0) {
+    setValidationError("These inputs leave no room for a deficit within the calculator’s supported calorie range.");
+    return;
+  }
+  const LBM = w * (1 - bf);
 
 const targetWeight = goalAmountKg ? w - goalAmountKg : LBM / (1 - targetBodyFatNumber / 100);
-
-if (!Number.isFinite(targetWeight) || targetWeight < 35 || targetWeight >= w) {
-  setValidationError("Choose a weight-loss goal that keeps your target weight realistic for your current starting point.");
-  return;
-}
 
 const targetBF = goalAmountKg
   ? Number((((targetWeight - LBM) / targetWeight) * 100).toFixed(1))
   : targetBodyFatNumber;
-
+const targetError = validateTarget(w, targetWeight, h, targetBF, sex);
+if (targetError) {
+  setValidationError(targetError);
+  return;
+}
 const weeklyLossKg = (dailyDeficit * 7) / 7700;
+const trend = generateTrend(w, targetWeight, weeklyLossKg, currentBodyFat, startingCut);
+if (!trend?.length) {
+  setValidationError("The goal is outside the forecast range for these inputs.");
+  return;
+}
+const weeksToGoal = trend.length;
+setValidationError(dailyDeficit < preferredDeficit ? "Your starting deficit was reduced to stay within the calculator’s supported calorie range." : "");
+setMaintenanceCalories(TDEE);
+setStepTarget(steps);
+setCustomSteps(steps);
+setExtraExerciseCalories(0);
+setCustomProtein("");
 
-const weeksToGoal = Math.max(
-  1,
-  Math.ceil((w - targetWeight) / weeklyLossKg)
-);
-
-const trend = generateTrend(w, targetWeight, weeksToGoal, Number(bodyFat), startingCut);
-
-const proteinTarget = Math.round(LBM * 2.2);
-
-const suggestedCalories = Math.round(TDEE - dailyDeficit);
-const fatTarget = Math.max(40, Math.round(w * 0.6));
-const carbTarget = Math.max(0, Math.round((suggestedCalories - proteinTarget * 4 - fatTarget * 9) / 4));
+const suggestedCalories = TDEE - dailyDeficit;
+const fatTarget = Math.min(Math.max(40, Math.round(w * 0.6)), Math.floor(suggestedCalories * 0.35 / 9));
+const proteinTarget = Math.min(Math.round(LBM * 2.2), Math.floor((suggestedCalories - fatTarget * 9) / 4));
+const carbTarget = Math.floor((suggestedCalories - proteinTarget * 4 - fatTarget * 9) / 4);
 const pace = weeklyLossKg / w < 0.0075 ? "Sustainable" : weeklyLossKg / w <= 0.01 ? "Ambitious" : "Aggressive";
 
 setResults({
-  targetWeight: targetWeight.toFixed(1),
+  targetWeight: targetWeight.toFixed(2),
   weeksToGoal,
   trend,
   proteinTarget,
@@ -427,16 +317,7 @@ const goal = dayjs().add(weeksToGoal, "week").format("MMM D YYYY");
 
 setGoalDate(goal);
 
-const milestoneCount = 3;
-
-const milestoneWeeks = Array.from(
-  { length: milestoneCount },
-  (_, i) => Math.round(((i + 1) / milestoneCount) * weeksToGoal)
-);
-
-const milestoneWeights = milestoneWeeks.map((w) => trend[w - 1]);
-
-setMilestones(milestoneWeights);
+setMilestones(forecastMilestones(trend));
 
 setCheatImpact(null);
 setCheckInMessage("");
@@ -458,7 +339,7 @@ useEffect(() => {
     const data: unknown = JSON.parse(saved);
     if (data && typeof data === "object") restorePlan(data as SavedPlan);
   } catch {
-    localStorage.removeItem("cutforecast-data");
+    try { localStorage.removeItem("cutforecast-data"); } catch { /* Storage may be unavailable. */ }
   } finally {
     setHydrated(true);
   }
@@ -481,12 +362,12 @@ useEffect(() => {
 
 useEffect(() => {
   if (!hydrated) return;
-  localStorage.setItem("cutforecast-data", JSON.stringify({
+  try { localStorage.setItem("cutforecast-data", JSON.stringify({
     weight, bodyFat, trainingDays, goalSpeed, stepTarget, results, targetBodyFat, sex, height, age,
     weightUnit, heightUnit, weightSt, weightLb, heightFt, heightIn, goalDate, milestones,
     customCalories, customProtein, maintenanceCalories, dailyDeficitValue, weeklyLossValue,
     customSteps, extraExerciseCalories, startingCut, checkins, weeklyHabits,
-  }));
+  })); } catch { /* The calculator also works without browser storage. */ }
 }, [hydrated, weight, bodyFat, trainingDays, goalSpeed, stepTarget, results, targetBodyFat, sex, height, age, weightUnit, heightUnit, weightSt, weightLb, heightFt, heightIn, goalDate, milestones, customCalories, customProtein, maintenanceCalories, dailyDeficitValue, weeklyLossValue, customSteps, extraExerciseCalories, startingCut, checkins, weeklyHabits]);
 
 useEffect(() => {
@@ -499,33 +380,44 @@ useEffect(() => {
 
 useEffect(() => {
   if (!authUser) {
-    setCloudReady(false);
+    setCloudReadyFor(null);
     return;
   }
 
   let active = true;
-  setCloudReady(false);
+  setCloudReadyFor(null);
   Promise.all([
     supabase.from("user_plans").select("plan").eq("user_id", authUser.id).maybeSingle(),
     supabase.from("user_checkins").select("id, week_number, weight_kg, created_at").eq("user_id", authUser.id).order("week_number"),
   ]).then(([planResult, checkinResult]) => {
-    if (active && planResult.data?.plan) restorePlan(planResult.data.plan as unknown as SavedPlan);
-    if (active && checkinResult.data) setCheckins(checkinResult.data as CheckIn[]);
-    if (active) setCloudReady(true);
+    if (!active) return;
+    if (planResult.error || checkinResult.error) {
+      setSyncMessage("Cloud sync is unavailable. Your plan can still be used on this device.");
+      return;
+    }
+    setSyncMessage("");
+    if (planResult.data?.plan) restorePlan(planResult.data.plan as unknown as SavedPlan);
+    if (checkinResult.data) setCheckins(checkinResult.data as CheckIn[]);
+    setCloudReadyFor(authUser.id);
   });
   return () => { active = false; };
 }, [authUser]);
 
 useEffect(() => {
-  if (!hydrated || !authUser || !cloudReady) return;
+  if (!hydrated || !authUser || cloudReadyFor !== authUser.id) return;
   const plan = {
     weight, bodyFat, trainingDays, goalSpeed, stepTarget, results, targetBodyFat, sex, height, age,
     weightUnit, heightUnit, weightSt, weightLb, heightFt, heightIn, goalDate, milestones,
     customCalories, customProtein, maintenanceCalories, dailyDeficitValue, weeklyLossValue,
     customSteps, extraExerciseCalories, startingCut, weeklyHabits,
   };
-  supabase.from("user_plans").upsert({ user_id: authUser.id, plan, updated_at: new Date().toISOString() });
-}, [hydrated, authUser, cloudReady, weight, bodyFat, trainingDays, goalSpeed, stepTarget, results, targetBodyFat, sex, height, age, weightUnit, heightUnit, weightSt, weightLb, heightFt, heightIn, goalDate, milestones, customCalories, customProtein, maintenanceCalories, dailyDeficitValue, weeklyLossValue, customSteps, extraExerciseCalories, startingCut, weeklyHabits]);
+  let active = true;
+  const timer = window.setTimeout(async () => {
+    const { error } = await supabase.from("user_plans").upsert({ user_id: authUser.id, plan, updated_at: new Date().toISOString() });
+    if (active) setSyncMessage(error ? "Your plan is saved on this device. Cloud sync failed." : "");
+  }, 600);
+  return () => { active = false; window.clearTimeout(timer); };
+}, [hydrated, authUser, cloudReadyFor, weight, bodyFat, trainingDays, goalSpeed, stepTarget, results, targetBodyFat, sex, height, age, weightUnit, heightUnit, weightSt, weightLb, heightFt, heightIn, goalDate, milestones, customCalories, customProtein, maintenanceCalories, dailyDeficitValue, weeklyLossValue, customSteps, extraExerciseCalories, startingCut, weeklyHabits]);
 
 const handleAuth = async (mode: "sign-in" | "sign-up") => {
   if (!authEmail || authPassword.length < 8) {
@@ -541,15 +433,20 @@ const handleAuth = async (mode: "sign-in" | "sign-up") => {
 };
 
 const resetPlan = async () => {
-  localStorage.removeItem("cutforecast-data");
+  try { localStorage.removeItem("cutforecast-data"); } catch { /* Storage may be unavailable. */ }
   setWeight(""); setBodyFat(""); setTrainingDays(""); setTargetBodyFat(""); setSex(""); setHeight(""); setAge("");
   setWeightSt(""); setWeightLb(""); setHeightFt(""); setHeightIn(""); setCustomCalories(""); setCustomProtein("");
   setStepTarget(null); setCustomSteps(null); setMaintenanceCalories(null); setResults(null); setGoalDate(null); setMilestones([]); setWeeklyHabits(defaultWeeklyHabits);
   setDailyDeficitValue(null); setWeeklyLossValue(null); setExtraExerciseCalories(0); setCheckInWeight(""); setCheckInWeek(1); setCheckInMessage(""); setCheckins([]);
   if (authUser) await supabase.from("user_checkins").delete().eq("user_id", authUser.id);
 };
-const recalculateFromCustom = () => {
-  if (!results || !customCalories) return;
+const recalculateFromCustom = ({
+  calorieInput = customCalories,
+  proteinInput = customProtein,
+  steps = customSteps ?? stepTarget ?? 8000,
+  exercise = extraExerciseCalories,
+}: { calorieInput?: string; proteinInput?: string; steps?: number; exercise?: number }) => {
+  if (!results) return;
 
   let w = Number(weight);
 let h = Number(height);
@@ -557,7 +454,7 @@ let h = Number(height);
 if (weightUnit === "st") {
   const st = Number(weightSt) || 0;
   const lb = Number(weightLb) || 0;
-  w = (st * 14 + lb) * 0.453592;
+  w = (st * 14 + lb) * KG_PER_POUND;
 }
 
 if (heightUnit === "ft") {
@@ -571,59 +468,36 @@ const bf = Number(bodyFat) / 100;
 
   const LBM = w * (1 - bf);
 
-  let BMR = 10 * w + 6.25 * h - 5 * a;
-  if (sex === "male") BMR += 5;
-  else BMR -= 161;
-
-  let activityMultiplier = 1.2;
-  if (Number(trainingDays) <= 3) activityMultiplier = 1.375;
-  else if (Number(trainingDays) <= 5) activityMultiplier = 1.55;
-  else activityMultiplier = 1.725;
-
-  let TDEE = BMR * activityMultiplier;
-
-const steps = customSteps || stepTarget || 8000;
-const stepBurn = (steps - 8000) * 0.04;
-
-TDEE += stepBurn + extraExerciseCalories;
-
-  const calories = Number(customCalories);
-
-  if (calories >= TDEE) {
-    alert("Calories must be below maintenance to lose weight.");
+  const TDEE = estimateMaintenance(w, h, a, sex, Number(trainingDays), steps, exercise);
+  const calories = Number(calorieInput || results.suggestedCalories);
+  if (!Number.isFinite(TDEE) || !Number.isFinite(calories) || calories < MIN_FORECAST_CALORIES || calories >= TDEE) {
+    setValidationError(`Enter a calorie target from ${MIN_FORECAST_CALORIES} kcal up to your estimated maintenance.`);
     return;
   }
 
   const dailyDeficit = TDEE - calories;
-  setDailyDeficitValue(Math.round(dailyDeficit));
-
-  const deficitLevel =
-    dailyDeficit < 400 ? "green" :
-    dailyDeficit < 700 ? "orange" :
-    "red";
-
-  setSliderColor(deficitLevel);
-
   const weeklyLossKg = (dailyDeficit * 7) / 7700;
-  setWeeklyLossValue(Number(weeklyLossKg.toFixed(2)));
-
-  const targetBodyFatNumber = Number(targetBodyFat) || 12;
-  const targetWeight = goalAmountKg ? w - goalAmountKg : LBM / (1 - targetBodyFatNumber / 100);
-  const targetBF = goalAmountKg
-    ? Number((((targetWeight - LBM) / targetWeight) * 100).toFixed(1))
-    : targetBodyFatNumber;
-
-  if (!Number.isFinite(targetWeight) || targetWeight < 35 || targetWeight >= w) {
-    setValidationError("Choose a weight-loss goal that keeps your target weight realistic for your current starting point.");
+  const targetWeight = Number(results.targetWeight);
+  const targetError = validateTarget(w, targetWeight, h, results.targetBF, sex);
+  if (targetError) { setValidationError(targetError); return; }
+  const trend = generateTrend(w, targetWeight, weeklyLossKg, Number(bodyFat), startingCut);
+  if (!trend?.length) {
+    setValidationError("The goal is outside the forecast range for these settings.");
     return;
   }
-
-  const weeksToGoal = Math.max(
-    1,
-    Math.ceil((w - targetWeight) / weeklyLossKg)
-  );
-
-  const trend = generateTrend(w, targetWeight, weeksToGoal, Number(bodyFat), startingCut);
+  const weeksToGoal = trend.length;
+  const targetBF = results.targetBF;
+  const proteinTarget = proteinInput.trim() ? Number(proteinInput) : Math.min(Math.round(LBM * 2.2), Math.floor((calories - results.fatTarget * 9) / 4));
+  if (!Number.isFinite(proteinTarget) || proteinTarget <= 0 || proteinTarget * 4 + results.fatTarget * 9 > calories) {
+    setValidationError("Choose a protein target that fits the calorie budget with the current fat target.");
+    return;
+  }
+  setValidationError("");
+  setStepTarget(steps);
+  setMaintenanceCalories(TDEE);
+  setDailyDeficitValue(dailyDeficit);
+  setSliderColor(dailyDeficit < 400 ? "green" : dailyDeficit < 700 ? "orange" : "red");
+  setWeeklyLossValue(Number(weeklyLossKg.toFixed(2)));
 
   setResults({
     ...results,
@@ -632,35 +506,28 @@ TDEE += stepBurn + extraExerciseCalories;
     weeksToGoal,
     trend,
     suggestedCalories: calories,
-    proteinTarget: customProtein
-      ? Number(customProtein)
-      : results.proteinTarget,
+    proteinTarget,
     fatTarget: results.fatTarget,
-    carbTarget: Math.max(0, Math.round((calories - (customProtein ? Number(customProtein) : results.proteinTarget) * 4 - results.fatTarget * 9) / 4)),
+    carbTarget: Math.max(0, Math.floor((calories - proteinTarget * 4 - results.fatTarget * 9) / 4)),
     weeklyLossKg: Number(weeklyLossKg.toFixed(2)),
     pace: weeklyLossKg / w < 0.0075 ? "Sustainable" : weeklyLossKg / w <= 0.01 ? "Ambitious" : "Aggressive",
   });
 
-  const goal = dayjs().add(weeksToGoal, "week").format("MMM D YYYY");
+  const goal = startDate.add(weeksToGoal, "week").format("MMM D YYYY");
   setGoalDate(goal);
 
-  const milestoneCount = 3;
-
-  const milestoneWeeks = Array.from(
-    { length: milestoneCount },
-    (_, i) => Math.round(((i + 1) / milestoneCount) * weeksToGoal)
-  );
-
-  const milestoneWeights = milestoneWeeks.map((w) => trend[w - 1]);
-
-  setMilestones(milestoneWeights);
+  setMilestones(forecastMilestones(trend));
 };
 const applyCheckIn = async () => {
   if (!results || !checkInWeight) return;
 
   const enteredWeight = Number(checkInWeight);
-  const loggedWeight = weightUnit === "kg" ? enteredWeight : enteredWeight * 0.453592;
-  const week = Math.max(1, Math.min(checkInWeek, results.weeksToGoal));
+  const loggedWeight = weightUnit === "kg" ? enteredWeight : enteredWeight * KG_PER_POUND;
+  if (!Number.isInteger(checkInWeek) || checkInWeek < 1 || checkInWeek > results.weeksToGoal) {
+    setCheckInMessage("Enter a whole week number within the forecast.");
+    return;
+  }
+  const week = checkInWeek;
   const expectedWeight = results.trend[week - 1];
 
   if (!enteredWeight || loggedWeight < 35 || loggedWeight > 350) {
@@ -668,14 +535,13 @@ const applyCheckIn = async () => {
     return;
   }
 
-  const expectedWeeklyLoss = Math.max(0.05, results.weeklyLossKg);
-  const remainingWeeks = Math.max(1, Math.ceil((loggedWeight - Number(results.targetWeight)) / expectedWeeklyLoss));
-  const adjustedTrend = [
-    ...results.trend.slice(0, week - 1),
-    loggedWeight,
-    ...generateTrend(loggedWeight, Number(results.targetWeight), remainingWeeks, Number(bodyFat), false),
-  ];
-  const updatedWeeks = week + remainingWeeks;
+  const remainingTrend = generateTrend(loggedWeight, Number(results.targetWeight), (dailyDeficitValue ?? results.weeklyLossKg * 7700 / 7) * 7 / 7700, Number(bodyFat), false, MAX_FORECAST_WEEKS - week);
+  if (!remainingTrend) {
+    setCheckInMessage("These inputs put the goal outside the forecast range.");
+    return;
+  }
+  const adjustedTrend = [...results.trend.slice(0, week - 1), loggedWeight, ...remainingTrend];
+  const updatedWeeks = adjustedTrend.length;
   const difference = loggedWeight - expectedWeight;
   const localCheckin: CheckIn = {
     id: `${week}-${Date.now()}`,
@@ -686,18 +552,9 @@ const applyCheckIn = async () => {
 
   setCheckins((current) => [...current.filter((entry) => entry.week_number !== week), localCheckin].sort((a, b) => a.week_number - b.week_number));
 
-  if (authUser) {
-    await supabase.from("user_checkins").delete().eq("user_id", authUser.id).eq("week_number", week);
-    const { data } = await supabase.from("user_checkins").insert({
-      user_id: authUser.id,
-      week_number: week,
-      weight_kg: loggedWeight,
-    }).select("id, week_number, weight_kg, created_at").single();
-    if (data) setCheckins((current) => [...current.filter((entry) => entry.week_number !== week), data as CheckIn].sort((a, b) => a.week_number - b.week_number));
-  }
-
   setResults({ ...results, trend: adjustedTrend, weeksToGoal: updatedWeeks });
-  setGoalDate(dayjs().add(updatedWeeks, "week").format("MMM D YYYY"));
+  setMilestones(forecastMilestones(adjustedTrend));
+  setGoalDate(startDate.add(updatedWeeks, "week").format("MMM D YYYY"));
   setCheckInMessage(
     difference > 0.25
       ? `Your average is ${difference.toFixed(1)} kg above forecast. Your timeline has been refreshed.`
@@ -706,17 +563,23 @@ const applyCheckIn = async () => {
       : "You are tracking close to forecast. Your timeline has been refreshed."
   );
   trackEvent("weekly_checkin_added", { week_number: week, signed_in: Boolean(authUser) });
-};
-useEffect(() => {
-  if (results && customCalories) {
-    recalculateFromCustom();
+  if (authUser && cloudReadyFor === authUser.id) {
+    const fields = "id, week_number, weight_kg, created_at";
+    const updated = await supabase.from("user_checkins").update({ weight_kg: loggedWeight })
+      .eq("user_id", authUser.id).eq("week_number", week).select(fields);
+    const saved = updated.error || updated.data?.length ? updated : await supabase.from("user_checkins").insert({
+      user_id: authUser.id,
+      week_number: week,
+      weight_kg: loggedWeight,
+    }).select(fields);
+    const entry = saved.data?.[0];
+    if (entry) setCheckins((current) => current.map((item) => item.id === localCheckin.id ? entry as CheckIn : item));
+    else setCheckInMessage("This check-in is saved on this device. It could not sync to your account.");
   }
-  // Recalculation is deliberately triggered by custom controls only; adding results would create a state-update loop.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [customCalories, customSteps, extraExerciseCalories]);
+};
 
   // 🔥 Dragging logic
-  const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+  const handleMouseDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const chart = chartRef.current;
     if (!chart || !results) return;
 
@@ -727,14 +590,15 @@ useEffect(() => {
       false
     );
 
-    if (points.length > 0) {
+    if (points[0]?.datasetIndex === 0) {
+      e.currentTarget.setPointerCapture(e.pointerId);
       dragStartTrendRef.current = [...results.trend];
-      dragStartWeeksRef.current = results.weeksToGoal;
+      dragStartDateRef.current = startDate.format("YYYY-MM-DD");
       setDraggingIndex(points[0].index);
     }
   };
 
-  const handleMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+  const handleMouseMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (draggingIndex === null || !results) return;
 
     const chart = chartRef.current;
@@ -744,41 +608,35 @@ useEffect(() => {
     const chartY = (e.clientY - canvasBounds.top) * (chart.height / canvasBounds.height);
     const valueAtPointer = yAxis.getValueForPixel(chartY);
     if (typeof valueAtPointer !== "number") return;
-    const newValue = Math.max(yAxis.min, Math.min(yAxis.max, valueAtPointer));
-
+    const chartValue = Math.max(yAxis.min, Math.min(yAxis.max, valueAtPointer));
     const originalTrend = dragStartTrendRef.current ?? results.trend;
-    const updated = [...originalTrend];
-    updated[draggingIndex] = parseFloat(newValue.toFixed(1));
-
     const target = Number(results.targetWeight);
-    for (let i = draggingIndex + 1; i < updated.length; i++) {
-      const offset = newValue - originalTrend[draggingIndex];
-      updated[i] = parseFloat((originalTrend[i] + offset).toFixed(1));
-    }
-    const changeFromForecast = newValue - originalTrend[draggingIndex];
-    const weeklyRate = Math.max(results.weeklyLossKg, 0.05);
-    const extraWeeks = changeFromForecast > 0 ? Math.ceil(changeFromForecast / weeklyRate) : 0;
-    let finalTrend = updated;
+    const newWeight = Math.max(target, weightUnit === "kg" ? chartValue : chartValue * KG_PER_POUND);
+    const change = newWeight - originalTrend[draggingIndex];
+    const finalTrend = originalTrend.slice(0, draggingIndex);
+    finalTrend.push(Math.round(newWeight * 100) / 100);
 
-    if (extraWeeks > 0) {
-      finalTrend = [...updated];
-      let currentWeight = finalTrend[finalTrend.length - 1];
-      for (let week = 0; week < extraWeeks; week++) {
-        currentWeight = Math.max(target, currentWeight - weeklyRate);
-        finalTrend.push(Number(currentWeight.toFixed(1)));
-      }
+    for (let i = draggingIndex + 1; i < originalTrend.length && finalTrend.at(-1)! > target; i++) {
+      finalTrend.push(Math.max(target, Math.round((originalTrend[i] + change) * 100) / 100));
+    }
+    const last = finalTrend.at(-1)!;
+    if (last > target) {
+      const extension = generateTrend(last, target, (dailyDeficitValue ?? results.weeklyLossKg * 7700 / 7) * 7 / 7700, Number(bodyFat), false, MAX_FORECAST_WEEKS - finalTrend.length);
+      if (!extension) return;
+      finalTrend.push(...extension);
     }
 
-    const weeksToGoal = (dragStartWeeksRef.current ?? results.weeksToGoal) + extraWeeks;
-    setCheatImpact(changeFromForecast > 0 ? extraWeeks * 7 : null);
+    const weeksToGoal = finalTrend.length;
+    setCheatImpact(weeksToGoal > originalTrend.length ? (weeksToGoal - originalTrend.length) * 7 : null);
     setResults({ ...results, trend: finalTrend, weeksToGoal });
-    setGoalDate(dayjs().add(weeksToGoal, "week").format("MMM D YYYY"));
+    setMilestones(forecastMilestones(finalTrend));
+    setGoalDate(dayjs(dragStartDateRef.current).add(weeksToGoal, "week").format("MMM D YYYY"));
   };
 
   const handleMouseUp = () => {
     setDraggingIndex(null);
     dragStartTrendRef.current = null;
-    dragStartWeeksRef.current = null;
+    dragStartDateRef.current = null;
   };
 const downloadShareImage = () => {
   const chart = chartRef.current;
@@ -890,10 +748,14 @@ const applyScenario = () => {
     extraCalories += 600;
   }
 
-  const hoursMatch = text.match(/(\d+)\s*hour/);
+  const hoursMatch = text.match(/(\d+(?:\.\d+)?)\s*hour/);
 
   if (hoursMatch) {
     const hours = Number(hoursMatch[1]);
+    if (hours <= 0 || hours > 20) {
+      setScenarioMessage("Enter between 0 and 20 extra activity hours per week.");
+      return;
+    }
     extraCalories *= hours;
   }
 
@@ -902,6 +764,7 @@ const applyScenario = () => {
   const dailyBurn = Math.round(extraCalories / 7);
 
   setExtraExerciseCalories(dailyBurn);
+  recalculateFromCustom({ exercise: dailyBurn });
 
   setScenarioMessage(
     `Detected activity change. Estimated extra burn: ${extraCalories} kcal/week (+${dailyBurn} kcal/day).`
@@ -976,7 +839,7 @@ const applyScenario = () => {
 <p className="text-sm text-zinc-500">Weight</p>
 
 <select
-value={weightUnit}
+aria-label="Weight units" value={weightUnit}
 onChange={(e) => setWeightUnit(e.target.value)}
 className="bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs"
 >
@@ -991,7 +854,7 @@ className="bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs"
 type="number"
 min="35"
 max="350"
-value={weight}
+aria-label="Weight" value={weight}
 onChange={(e) => setWeight(e.target.value)}
 placeholder="Enter your weight (kg)"
 className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1002,7 +865,7 @@ className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
 <div className="flex gap-2">
 
 <select
-value={weightSt}
+aria-label="Stone" value={weightSt}
 onChange={(e) => setWeightSt(e.target.value)}
 className="w-full p-3 bg-zinc-800 rounded"
 >
@@ -1013,7 +876,7 @@ className="w-full p-3 bg-zinc-800 rounded"
 </select>
 
 <select
-value={weightLb}
+aria-label="Pounds" value={weightLb}
 onChange={(e) => setWeightLb(e.target.value)}
 className="w-full p-3 bg-zinc-800 rounded"
 >
@@ -1031,7 +894,7 @@ className="w-full p-3 bg-zinc-800 rounded"
               type="number"
               min="3"
               max="70"
-              value={bodyFat}
+              aria-label="Current body fat" value={bodyFat}
               onChange={(e) => setBodyFat(e.target.value)}
               placeholder="Enter body fat %"
               className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1041,7 +904,7 @@ className="w-full p-3 bg-zinc-800 rounded"
               type="number"
               min="0"
               max="7"
-              value={trainingDays}
+              aria-label="Training days per week" value={trainingDays}
               onChange={(e) => setTrainingDays(e.target.value)}
               placeholder="Training days per week"
               className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1050,7 +913,7 @@ className="w-full p-3 bg-zinc-800 rounded"
             />
             <p className="text-sm text-zinc-500">Sex</p>
             <select
-            value={sex}
+            aria-label="Sex" value={sex}
             onChange={(e) => setSex(e.target.value)}
             className="w-full p-3 bg-zinc-800 rounded text-gray-400"
             >
@@ -1061,9 +924,9 @@ className="w-full p-3 bg-zinc-800 rounded"
             <p className="text-sm text-zinc-500">Age</p>
             <input
               type="number"
-              min="16"
+              min="18"
               max="100"
-              value={age}
+              aria-label="Age" value={age}
               onChange={(e) => setAge(e.target.value)}
               placeholder="Enter your age"
               className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1073,7 +936,7 @@ className="w-full p-3 bg-zinc-800 rounded"
 <p className="text-sm text-zinc-500">Height</p>
 
 <select
-value={heightUnit}
+aria-label="Height units" value={heightUnit}
 onChange={(e) => setHeightUnit(e.target.value)}
 className="bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs"
 >
@@ -1088,7 +951,7 @@ className="bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs"
 type="number"
 min="120"
 max="240"
-value={height}
+aria-label="Height" value={height}
 onChange={(e) => setHeight(e.target.value)}
 placeholder="Enter your height (cm)"
 className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1099,7 +962,7 @@ className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
 <div className="flex gap-2">
 
 <select
-value={heightFt}
+aria-label="Feet" value={heightFt}
 onChange={(e) => setHeightFt(e.target.value)}
 className="w-full p-3 bg-zinc-800 rounded"
 >
@@ -1110,7 +973,7 @@ className="w-full p-3 bg-zinc-800 rounded"
 </select>
 
 <select
-value={heightIn}
+aria-label="Inches" value={heightIn}
 onChange={(e) => setHeightIn(e.target.value)}
 className="w-full p-3 bg-zinc-800 rounded"
 >
@@ -1135,7 +998,7 @@ className="w-full p-3 bg-zinc-800 rounded"
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
-              value={targetBodyFat}
+              aria-label="Target body fat" value={targetBodyFat}
               onChange={(e) => setTargetBodyFat(e.target.value)}
               placeholder="Target body fat % (e.g. 12)"
               className="w-full p-3 bg-zinc-800 rounded placeholder-gray-400"
@@ -1199,7 +1062,8 @@ className="w-full p-3 bg-zinc-800 rounded"
               <span className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-400 font-bold text-zinc-950">2</span>
               <h2 className="text-xl font-semibold">Your Plan</h2>
             </div>
-            <p className="text-sm text-zinc-500">Your personalised targets will appear here.</p>
+            {!results && <p className="text-sm text-zinc-500">Your personalised targets will appear here.</p>}
+            {syncMessage && <p role="status" className="text-sm text-amber-200">{syncMessage}</p>}
 
             {results && (
               <>
@@ -1210,14 +1074,14 @@ className="w-full p-3 bg-zinc-800 rounded"
                 <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3 text-center">
                   <p className="text-xs font-bold uppercase tracking-wider text-emerald-300">{results.pace} pace</p>
                   <p className="mt-1 text-lg font-semibold">{results.weeklyLossKg} kg/week expected</p>
-                  <p className="mt-1 text-xs text-zinc-400">A realistic result can vary by around 1–2 weeks due to water weight, adherence, and daily activity.</p>
+                  <p className="mt-1 text-xs text-zinc-400">The forecast is an estimate. Water weight, activity, and adherence can move your actual goal date.</p>
                 </div>
                 <div className="grid grid-cols-3 gap-2 text-center text-sm">
                   <div className="rounded-lg bg-zinc-800 p-2"><p className="font-semibold">{results.proteinTarget}g</p><p className="text-xs text-zinc-500">protein</p></div>
                   <div className="rounded-lg bg-zinc-800 p-2"><p className="font-semibold">{results.fatTarget}g</p><p className="text-xs text-zinc-500">fat</p></div>
                   <div className="rounded-lg bg-zinc-800 p-2"><p className="font-semibold">{results.carbTarget}g</p><p className="text-xs text-zinc-500">carbs</p></div>
                 </div>
-                <p className="text-center text-xs text-zinc-500">Goal: {goalAmountKg ? `lose ${goalAmountKg} kg (target ~${results.targetWeight} kg)` : `${results.targetBF}% body fat`} · {stepTarget} daily steps · maintenance after goal ~{Math.round(results.suggestedCalories + 500)} kcal</p>
+                <p className="text-center text-xs text-zinc-500">Goal: {goalAmountKg ? `lose ${goalAmountKg} kg (target ~${results.targetWeight} kg)` : `${results.targetBF}% body fat`} · {stepTarget} daily steps</p>
                 <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div><h3 className="font-semibold text-emerald-100">This week&apos;s focus</h3><p className="mt-1 text-xs text-zinc-400">Tick these off as you build consistency.</p></div>
@@ -1248,6 +1112,7 @@ className="w-full p-3 bg-zinc-800 rounded"
             )}
             {results && (
           <div className="bg-zinc-900 p-4 rounded-xl mt-4 space-y-3">
+          {validationError && <p role="status" className="text-sm text-amber-200">{validationError}</p>}
 
           <h3 className="text-lg font-semibold text-center">
           Adjust your diet
@@ -1267,7 +1132,8 @@ className="w-full p-3 bg-zinc-800 rounded"
     max="20000"
     step="500"
     value={customSteps || stepTarget || 8000}
-    onChange={(e) => setCustomSteps(Number(e.target.value))}
+    aria-label="Daily steps"
+    onChange={(e) => { const steps = Number(e.target.value); setCustomSteps(steps); recalculateFromCustom({ steps }); }}
     className="w-full h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
   />
 
@@ -1288,11 +1154,12 @@ className="w-full p-3 bg-zinc-800 rounded"
 
   <input
   type="range"
-  min={maintenanceCalories ? maintenanceCalories - 900 : 1500}
-  max={maintenanceCalories ? maintenanceCalories - 100 : 2600}
-  step="50"
-  value={Number(customCalories)}
-  onChange={(e) => setCustomCalories(e.target.value)}
+  min={Math.max(MIN_FORECAST_CALORIES, maintenanceCalories ? maintenanceCalories - 900 : 1500)}
+  max={maintenanceCalories ? Math.max(MIN_FORECAST_CALORIES, maintenanceCalories - 1) : 2600}
+  step="1"
+  value={Number(customCalories || results.suggestedCalories)}
+  aria-label="Calories per day"
+  onChange={(e) => { const calorieInput = e.target.value; setCustomCalories(calorieInput); recalculateFromCustom({ calorieInput }); }}
   className={`w-full h-2 bg-zinc-700 rounded-lg appearance-none cursor-pointer ${
   sliderColor === "green"
     ? "accent-green-500"
@@ -1309,8 +1176,8 @@ className="w-full p-3 bg-zinc-800 rounded"
 )}
 
   <div className="flex justify-between text-xs text-zinc-500">
-    <span>{maintenanceCalories ? maintenanceCalories - 900 : 1500}</span>
-    <span>{maintenanceCalories ? maintenanceCalories - 100 : 2600}</span>
+    <span>{Math.max(MIN_FORECAST_CALORIES, maintenanceCalories ? maintenanceCalories - 900 : 1500)}</span>
+    <span>{maintenanceCalories ? Math.max(MIN_FORECAST_CALORIES, maintenanceCalories - 1) : 2600}</span>
   </div>
 
 </div>
@@ -1318,7 +1185,8 @@ className="w-full p-3 bg-zinc-800 rounded"
           <input
           type="number"
           value={customProtein}
-          onChange={(e) => setCustomProtein(e.target.value)}
+          aria-label="Protein per day"
+          onChange={(e) => { const proteinInput = e.target.value; setCustomProtein(proteinInput); recalculateFromCustom({ proteinInput }); }}
           placeholder="Protein per day (optional)"
           className="w-full p-3 bg-zinc-800 rounded"
           />
@@ -1330,7 +1198,7 @@ Describe a change to your routine
 
 <input
   type="text"
-  value={scenarioInput}
+  aria-label="Activity change" value={scenarioInput}
   onChange={(e) => setScenarioInput(e.target.value)}
   placeholder="Example: I'll start cycling 4 hours a week"
   className="w-full p-3 bg-zinc-900 rounded"
@@ -1361,17 +1229,17 @@ Apply scenario
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <label className="text-xs text-zinc-400">Week into plan
-                  <input type="number" min="1" max={results.weeksToGoal} value={checkInWeek} onChange={(e) => setCheckInWeek(Number(e.target.value))} className="mt-1 w-full rounded bg-zinc-900 p-2 text-white" />
+                  <input type="number" min="1" max={results.weeksToGoal} aria-label="Check-in week" value={checkInWeek} onChange={(e) => setCheckInWeek(Number(e.target.value))} className="mt-1 w-full rounded bg-zinc-900 p-2 text-white" />
                 </label>
                 <label className="text-xs text-zinc-400">7-day average ({weightUnit === "kg" ? "kg" : "lb"})
-                  <input type="number" min="35" value={checkInWeight} onChange={(e) => setCheckInWeight(e.target.value)} placeholder={weightUnit === "kg" ? "e.g. 78.4" : "e.g. 173"} className="mt-1 w-full rounded bg-zinc-900 p-2 text-white" />
+                  <input type="number" min={weightUnit === "kg" ? 35 : Math.ceil(35 / KG_PER_POUND)} step="0.1" aria-label="Average weight" value={checkInWeight} onChange={(e) => setCheckInWeight(e.target.value)} placeholder={weightUnit === "kg" ? "e.g. 78.4" : "e.g. 173"} className="mt-1 w-full rounded bg-zinc-900 p-2 text-white" />
                 </label>
               </div>
               <button onClick={applyCheckIn} className="w-full rounded bg-sky-400 px-4 py-2 text-sm font-bold text-zinc-950">Refresh forecast</button>
               {checkInMessage && <p className="text-xs text-sky-100">{checkInMessage}</p>}
-              {progressStatus && (
-                <div className={`rounded-lg border p-3 text-center ${progressStatus === "On track" ? "border-emerald-400/30 bg-emerald-400/10" : progressStatus === "Ahead of forecast" ? "border-sky-400/30 bg-sky-400/10" : "border-amber-400/30 bg-amber-400/10"}`}>
-                  <p className="text-xs font-bold uppercase tracking-wider">{progressStatus}</p>
+              {latestCheckin && (
+                <div className="rounded-lg border border-sky-400/30 bg-sky-400/10 p-3 text-center">
+                  <p className="text-xs font-bold uppercase tracking-wider">Latest weekly average</p>
                   <p className="mt-1 text-xs text-zinc-300">Latest check-in: {weightUnit === "kg" ? `${latestCheckin?.weight_kg} kg` : `${Math.round((latestCheckin?.weight_kg || 0) * 2.20462)} lb`} at week {latestCheckin?.week_number}</p>
                 </div>
               )}
@@ -1398,11 +1266,11 @@ Apply scenario
   let displayWeight = "";
 
   if (weightUnit === "kg") {
-    displayWeight = `${w} kg`;
+    displayWeight = `${Number(w.toFixed(2))} kg`;
   } else {
-    const totalLb = w * 2.20462;
+    const totalLb = Math.round(w / KG_PER_POUND);
     const st = Math.floor(totalLb / 14);
-    const lb = Math.round(totalLb % 14);
+    const lb = totalLb % 14;
 
     displayWeight = `${st} st ${lb} lb`;
   }
@@ -1418,9 +1286,12 @@ Apply scenario
   Generated with CutForecast.com
 </p>
           <div
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseUp={handleMouseUp}
+            className={results ? "touch-pan-x" : undefined}
+            onPointerDown={handleMouseDown}
+            onPointerMove={handleMouseMove}
+            onPointerUp={handleMouseUp}
+            onPointerCancel={handleMouseUp}
+            onLostPointerCapture={handleMouseUp}
           >
            
             <Line
@@ -1472,7 +1343,7 @@ text: "Timeline"
 }}
 data={{
 labels: (results?.trend || emptyTrend).map((_, i) =>
-dayjs().add(i, "week").format("MMM D")
+startDate.add(i + 1, "week").format("MMM D")
 ),
 datasets: [
 {
@@ -1514,48 +1385,16 @@ borderColor: "green",
 borderDash: [5,5],
 pointRadius: 0
 },
-{
-label: "If calorie deficit is increased later",
-data: (results?.trend || emptyTrend).map((w, i) => {
 
-  if (!results) return w;
-
-  const plateauWeek = Math.round(results.weeksToGoal * 0.6);
-
-  let value = w;
-
-  if (i >= plateauWeek) {
-
-    const extraDeficit = dailyDeficitValue
-      ? dailyDeficitValue * 0.00013
-      : 0.05;
-
-    const extraLoss = (i - plateauWeek) * extraDeficit;
-
-    value = w - extraLoss;
-  }
-
-  // convert to lb if needed
-  return weightUnit === "kg"
-    ? parseFloat(value.toFixed(1))
-    : parseFloat((value * 2.20462).toFixed(1));
-
-}),
-borderColor: "blue",
-borderDash: [6,6],
-tension: 0.4,
-pointRadius: 0
-}
 ]
 
 }}
 
 />            <p className="text-sm text-gray-600 mt-3 text-center">
-            Try dragging the points to simulate cheat days — the rest of the plan will adjust.
+            Drag a forecast point to see how a different scale reading could change your timeline.
             </p>
             <p className="text-xs text-gray-500 text-center mt-2">
-            Weight loss often slows due to metabolic adaptation. 
-            The blue line shows what may happen if you increase your deficit later in the cut.
+            The forecast allows for weight loss to slow over time. The plotted line is an estimate.
             </p>
             {cheatImpact && (
             <p className="text-red-400 text-center mt-2">
