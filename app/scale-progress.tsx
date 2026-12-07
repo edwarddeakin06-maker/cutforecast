@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Line } from "react-chartjs-2";
 import dayjs from "dayjs";
 import Link from "next/link";
@@ -16,6 +16,7 @@ export function ScaleProgress({ imperial, estimate }: {
   imperial: boolean;
   estimate: (weight: number, bodyFat?: number) => Targets | null;
 }) {
+  const manualImport = useRef<HTMLDetailsElement>(null);
   const [readings, setReadings] = useState<Reading[]>([]);
   const [text, setText] = useState("");
   const [message, setMessage] = useState("");
@@ -82,16 +83,19 @@ export function ScaleProgress({ imperial, estimate }: {
   return (
     <section id="scale-progress" className="rounded-2xl border border-white/10 bg-zinc-900 p-5 sm:p-7">
       <h2 className="text-xl font-semibold">Scale progress</h2>
-      <p className="mt-2 max-w-2xl text-sm text-zinc-300">In INSMART Health, open Curve, share your history as text, and paste it below. You can also import a CSV saved from Excel. Import one person’s history at a time. The export is processed in your browser.</p>
+      <p className="mt-2 max-w-2xl text-sm text-zinc-300">Copy the weigh-in text from INSMART Health, then paste it here to update your progress.</p>
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <button type="button" className={buttonClass} onClick={async () => {
           try { previewText(await navigator.clipboard.readText()); }
-          catch { setMessage("Open manual import and use the Paste menu in the text box."); }
-        }}>Review copied readings</button>
-        <Link href="/iphone-scale-setup" className="text-sm text-sky-300 underline">Set up iPhone handoff</Link>
+          catch {
+            if (manualImport.current) manualImport.current.open = true;
+            setMessage("Touch and hold the text box, tap Paste, then tap Preview readings.");
+          }
+        }}>Paste readings</button>
+        <Link href="/iphone-scale-setup" className="text-sm text-sky-300 underline">iPhone instructions</Link>
       </div>
-      <details className="mt-4 rounded-xl border border-zinc-700 p-3">
-        <summary className="cursor-pointer font-semibold">Import scale readings</summary>
+      <details ref={manualImport} className="mt-4 rounded-xl border border-zinc-700 p-3">
+        <summary className="cursor-pointer font-semibold">Paste manually or import a file</summary>
         <label className="mt-4 block text-sm font-medium" htmlFor="scale-text">INSMART export text</label>
         <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} />
         <div className="mt-3 flex flex-wrap items-center gap-3">
