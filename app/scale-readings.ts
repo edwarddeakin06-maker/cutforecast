@@ -236,17 +236,17 @@ export function dailyReadings(items: Reading[]) {
   return Array.from(days.values());
 }
 
-export function recentAverage(items: Reading[], today: string) {
+export function recentAverage(items: Reading[], today: string, minimumDays = 3) {
   const todayTime = Date.parse(today);
   const dates = dailyReadings(items).filter(item => {
     const age = (todayTime - Date.parse(item.date.slice(0, 10))) / 86400000;
     return age >= 0 && age < 7;
   });
-  if (dates.length < 3) return null;
+  if (dates.length < minimumDays) return null;
   const fats = dates.flatMap(item => item.fat === undefined ? [] : [item.fat]);
   return {
     days: dates.length,
     weight: dates.reduce((sum, item) => sum + item.weight, 0) / dates.length,
-    fat: fats.length >= 3 ? fats.reduce((sum, value) => sum + value, 0) / fats.length : undefined,
+    fat: fats.length >= minimumDays ? fats.reduce((sum, value) => sum + value, 0) / fats.length : undefined,
   };
 }

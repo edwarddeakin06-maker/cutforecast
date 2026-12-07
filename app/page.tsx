@@ -18,6 +18,7 @@ import {
 } from "chart.js";
 import dayjs from "dayjs";
 import { ScaleProgress } from "./scale-progress";
+import { dailyReadings, recentAverage, type Reading } from "./scale-readings";
 import { estimateMaintenance, forecastMilestones, generateTrend, KG_PER_POUND, MAX_FORECAST_WEEKS, MIN_FORECAST_CALORIES, validateTarget } from "./forecast";
 
 ChartJS.register(
@@ -52,6 +53,7 @@ const hoverLine: Plugin<"line"> = {
 
 type ResultsType = {
   targetWeight: string;
+  scaleSignature?: string;
   weeksToGoal: number;
   trend: number[];
   proteinTarget: number;
@@ -161,6 +163,8 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
   const [checkInWeight, setCheckInWeight] = useState("");
   const [checkInMessage, setCheckInMessage] = useState("");
   const [checkins, setCheckins] = useState<CheckIn[]>([]);
+  const [scaleReadings, setScaleReadings] = useState<Reading[]>([]);
+  const scaleMigrationDone = useRef(false);
   const [weeklyHabits, setWeeklyHabits] = useState<WeeklyHabits>(defaultWeeklyHabits);
   const [hydrated, setHydrated] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -172,7 +176,7 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
   const [syncMessage, setSyncMessage] = useState("");
   const [shareMessage, setShareMessage] = useState("");
   // 🔥 Default empty graph
-  const emptyTrend = Array.from({ length: 8 }, () => 0);
+
   const parsedGoalDate = dayjs(goalDate);
   const startDate = results && parsedGoalDate.isValid() ? parsedGoalDate.subtract(results.weeksToGoal, "week") : dayjs();
   const latestCheckin = checkins[checkins.length - 1];
@@ -211,34 +215,7 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
     (window as AnalyticsWindow).gtag?.("event", eventName, parameters);
   };
 
-  const estimateScaleTargets = (latestWeight: number, latestFat?: number) => {
-    const heightCm = heightUnit === "ft" ? (Number(heightFt) * 12 + Number(heightIn)) * 2.54 : Number(height);
-    const ageYears = Number(age);
-    const days = Number(trainingDays);
-    const bodyFatPercent = latestFat ?? Number(bodyFat);
-    const proposedFat = Number(targetBodyFat);
-    if (latestWeight < 35 || latestWeight > 350 || heightCm < 120 || heightCm > 240 ||
-        ageYears < 18 || ageYears > 100 || !["male", "female"].includes(sex) ||
-        !trainingDays.trim() || !Number.isInteger(days) || days < 0 || days > 7 ||
-        bodyFatPercent < 3 || bodyFatPercent > 70 || !targetBodyFat.trim() || !Number.isFinite(proposedFat) ||
-        proposedFat >= bodyFatPercent) return null;
-    const lean = latestWeight * (1 - bodyFatPercent / 100);
-    const fixedTarget = results ? Number(results.targetWeight) : lean / (1 - proposedFat / 100);
-    const impliedFat = 100 * (fixedTarget - lean) / fixedTarget;
-    if (validateTarget(latestWeight, fixedTarget, heightCm, impliedFat, sex)) return null;
-    const steps = stepTarget ?? (goalSpeed === "slow" ? 7000 : goalSpeed === "aggressive" ? 11000 : 9000);
-    const preferredDeficit = dailyDeficitValue ?? (goalSpeed === "slow" ? 300 : goalSpeed === "aggressive" ? 700 : 500);
-    const maintenance = estimateMaintenance(latestWeight, heightCm, ageYears, sex, days, steps, extraExerciseCalories);
-    const deficit = Math.floor(Math.min(preferredDeficit, maintenance - MIN_FORECAST_CALORIES, latestWeight * 11));
-    if (!Number.isFinite(deficit) || deficit <= 0) return null;
-    const calories = maintenance - deficit;
-    const fat = Math.min(Math.max(40, Math.round(latestWeight * 0.6)), Math.floor(calories * 0.35 / 9));
-    const protein = Math.min(Math.round(lean * 2.2), Math.floor((calories - fat * 9) / 4));
-    const carbs = Math.floor((calories - fat * 9 - protein * 4) / 4);
-    return { calories, protein, fat, carbs, changed: deficit < preferredDeficit };
-  };
-
-  const calculate = () => {
+  const calculate = (scale?: { weight: number; fat?: number; signature: string }) => {
 
   let w = Number(weight);
   let h = Number(height);
@@ -263,7 +240,8 @@ if (heightUnit === "ft") {
 
 }
 
-  const currentBodyFat = Number(bodyFat);
+  if (scale) w = scale.weight;
+  const currentBodyFat = scale?.fat ?? Number(bodyFat);
   const targetBodyFatNumber = Number(targetBodyFat);
   const days = Number(trainingDays);
   const a = Number(age);
@@ -284,10 +262,12 @@ if (heightUnit === "ft") {
   }
 
   const bf = currentBodyFat / 100;
-  const preferredDeficit = goalSpeed === "slow" ? 300 : goalSpeed === "aggressive" ? 700 : 500;
-  const steps = goalSpeed === "slow" ? 7000 : goalSpeed === "aggressive" ? 11000 : 9000;
-  const TDEE = estimateMaintenance(w, h, a, sex, days, steps, 0);
-  const dailyDeficit = Math.min(preferredDeficit, TDEE - MIN_FORECAST_CALORIES);
+  const defaultDeficit = goalSpeed === "slow" ? 300 : goalSpeed === "aggressive" ? 700 : 500;
+  const defaultSteps = goalSpeed === "slow" ? 7000 : goalSpeed === "aggressive" ? 11000 : 9000;
+  const preferredDeficit = scale ? dailyDeficitValue ?? defaultDeficit : defaultDeficit;
+  const steps = scale ? customSteps ?? stepTarget ?? defaultSteps : defaultSteps;
+  const TDEE = estimateMaintenance(w, h, a, sex, days, steps, scale ? extraExerciseCalories : 0);
+  const dailyDeficit = Math.floor(Math.min(preferredDeficit, TDEE - MIN_FORECAST_CALORIES, scale ? w * 11 : Infinity));
   if (dailyDeficit <= 0) {
     setValidationError("These inputs leave no room for a deficit within the calculator’s supported calorie range.");
     return;
@@ -305,7 +285,7 @@ if (targetError) {
   return;
 }
 const weeklyLossKg = (dailyDeficit * 7) / 7700;
-const trend = generateTrend(w, targetWeight, weeklyLossKg, currentBodyFat, startingCut);
+const trend = generateTrend(w, targetWeight, weeklyLossKg, currentBodyFat, scale ? false : startingCut);
 if (!trend?.length) {
   setValidationError("The goal is outside the forecast range for these inputs.");
   return;
@@ -315,17 +295,21 @@ setValidationError(dailyDeficit < preferredDeficit ? "Your starting deficit was 
 setMaintenanceCalories(TDEE);
 setStepTarget(steps);
 setCustomSteps(steps);
-setExtraExerciseCalories(0);
-setCustomProtein("");
+if (!scale) {
+  setExtraExerciseCalories(0);
+  setCustomProtein("");
+}
 
 const suggestedCalories = TDEE - dailyDeficit;
 const fatTarget = Math.min(Math.max(40, Math.round(w * 0.6)), Math.floor(suggestedCalories * 0.35 / 9));
-const proteinTarget = Math.min(Math.round(LBM * 2.2), Math.floor((suggestedCalories - fatTarget * 9) / 4));
+const preferredProtein = scale && Number(customProtein) > 0 ? Number(customProtein) : Math.round(LBM * 2.2);
+const proteinTarget = Math.min(preferredProtein, Math.floor((suggestedCalories - fatTarget * 9) / 4));
 const carbTarget = Math.floor((suggestedCalories - proteinTarget * 4 - fatTarget * 9) / 4);
 const pace = weeklyLossKg / w < 0.0075 ? "Sustainable" : weeklyLossKg / w <= 0.01 ? "Ambitious" : "Aggressive";
 
 setResults({
   targetWeight: targetWeight.toFixed(2),
+  scaleSignature: scale?.signature ?? results?.scaleSignature,
   weeksToGoal,
   trend,
   proteinTarget,
@@ -350,10 +334,53 @@ setMilestones(forecastMilestones(trend));
 setCheatImpact(null);
 setCheckInMessage("");
 trackEvent("plan_calculated", { goal_speed: goalSpeed, pace });
-if (window.innerWidth < 768) {
+if (!scale && window.innerWidth < 768) {
   window.setTimeout(() => document.getElementById("your-plan")?.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
 }
+return true;
 };
+
+  const applyScaleReadings = (items: Reading[]) => {
+    const today = dayjs().format("YYYY-MM-DD");
+    const latest = items.filter(item => item.date.slice(0, 10) <= today).at(-1);
+    const average = recentAverage(items, today, 1);
+    if (!latest || !average) return "Older readings added to the main graph.";
+    if (latest.weight >= 35 && latest.weight <= 350) {
+      setWeight(String(latest.weight));
+      const pounds = latest.weight / KG_PER_POUND;
+      const roundedPounds = Math.round(pounds);
+      setWeightSt(String(Math.floor(roundedPounds / 14)));
+      setWeightLb(String(roundedPounds % 14));
+    }
+    if (latest.fat != null && latest.fat >= 3 && latest.fat <= 70) setBodyFat(String(latest.fat));
+    const signature = [latest.date, average.days, average.weight, average.fat ?? latest.fat].join("|");
+    if (results?.scaleSignature === signature) return "The main graph and plan are up to date.";
+    const updated = calculate({ weight: average.weight, fat: average.fat ?? latest.fat, signature });
+    return updated
+      ? "Your Stats, Your Plan and the main graph have been updated."
+      : "Readings are on the main graph. Check Your Stats to finish updating Your Plan.";
+  };
+
+  useEffect(() => {
+    if (!hydrated || !scaleReadings.length || scaleMigrationDone.current) return;
+    scaleMigrationDone.current = true;
+    applyScaleReadings(scaleReadings);
+    // Bring existing local scale imports into the plan once after hydration.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated, scaleReadings]);
+
+  const plottedScale = dailyReadings(scaleReadings).slice(-180);
+  const scaleByDay = new Map(plottedScale.map(reading => [reading.date.slice(0, 10), reading.weight]));
+  const forecastDays = (results?.trend ?? []).map((_, index) => startDate.add(index + 1, "week").format("YYYY-MM-DD"));
+  const checkinByDay = new Map(checkins.map(entry => [
+    plottedScale.length ? dayjs(entry.created_at).format("YYYY-MM-DD") : startDate.add(entry.week_number, "week").format("YYYY-MM-DD"),
+    entry.weight_kg,
+  ]));
+  const chartDays = [...new Set([...scaleByDay.keys(), ...forecastDays, ...checkinByDay.keys()])].sort();
+  const forecastIndexByDay = new Map(forecastDays.map((day, index) => [day, index]));
+  const displayChartWeight = (kg: number | undefined) =>
+    kg === undefined ? null : weightUnit === "kg" ? kg : Math.round(kg / KG_PER_POUND * 10) / 10;
+
   useEffect(() => {
   if (navigator.language === "en-GB") {
     setWeightUnit("st");
@@ -618,11 +645,13 @@ const applyCheckIn = async () => {
       false
     );
 
-    if (points[0]?.datasetIndex === 0) {
+    const point = points[0];
+    const weekIndex = point?.datasetIndex === 0 ? forecastIndexByDay.get(chartDays[point.index]) : undefined;
+    if (weekIndex !== undefined) {
       e.currentTarget.setPointerCapture(e.pointerId);
       dragStartTrendRef.current = [...results.trend];
       dragStartDateRef.current = startDate.format("YYYY-MM-DD");
-      setDraggingIndex(points[0].index);
+      setDraggingIndex(weekIndex);
     }
   };
 
@@ -1078,7 +1107,7 @@ className="w-full p-3 bg-zinc-800 rounded"
               </p>
             )}
             <button
-              onClick={calculate}
+              onClick={() => calculate()}
               className="w-full py-3 bg-green-500 rounded font-bold text-black"
             >
               Calculate
@@ -1309,10 +1338,14 @@ Apply scenario
         </div>
         )}
 
-        {!embedded && <ScaleProgress imperial={weightUnit !== "kg"} estimate={estimateScaleTargets} />}
+        {!embedded && <ScaleProgress imperial={weightUnit !== "kg"} onLoad={setScaleReadings} onSave={items => {
+          scaleMigrationDone.current = true;
+          setScaleReadings(items);
+          return items.length ? applyScaleReadings(items) : "";
+        }} />}
 
         {/* 🔥 GRAPH (always visible) */}
-        <div className="bg-white text-black p-5 sm:p-7 rounded-2xl w-full shadow-2xl shadow-black/30">
+        <div id="main-forecast" className="bg-white text-black p-5 sm:p-7 rounded-2xl w-full shadow-2xl shadow-black/30">
           <p className="text-center text-xs text-gray-500 mb-2">
   Generated with CutForecast.com
 </p>
@@ -1326,10 +1359,11 @@ Apply scenario
           >
            
             <Line
-ref={chartRef}
+ref={chartRef} aria-label="Main weight forecast and actual scale readings" role="img"
 plugins={[hoverLine]}
 options={{
 responsive: true,
+animation: false,
 interaction: {
 mode: "index",
 intersect: false
@@ -1342,8 +1376,8 @@ position: "top"
 tooltip: {
 callbacks: {
 title: (context) => {
-const week = context[0].dataIndex + 1;
-return `Week ${week}`;
+const day = chartDays[context[0].dataIndex];
+return dayjs(day).format("D MMM YYYY");
 },
 label: (context) => {
 const weight = Number(context.raw);
@@ -1373,52 +1407,46 @@ text: "Timeline"
 }
 }}
 data={{
-labels: (results?.trend || emptyTrend).map((_, i) =>
-startDate.add(i + 1, "week").format("MMM D")
-),
+labels: chartDays.map(day => dayjs(day).format("MMM D")),
 datasets: [
-{
-label: "Predicted Weight",
-data: (results?.trend || emptyTrend).map((w) =>
-  weightUnit === "kg" ? w : parseFloat((w * 2.20462).toFixed(1))
-),
-borderColor: "red",
-tension: 0.4,
-pointRadius: 5,
-pointHoverRadius: 8,
-pointHitRadius: 12,
-},
-
-{
-label: "Your check-ins",
-data: (results?.trend || emptyTrend).map((_, i) => {
-  const entry = checkins.find((checkin) => checkin.week_number === i + 1);
-  if (!entry) return null;
-  return weightUnit === "kg" ? entry.weight_kg : parseFloat((entry.weight_kg * 2.20462).toFixed(1));
-}),
-borderColor: "#0ea5e9",
-backgroundColor: "#0ea5e9",
-showLine: false,
-pointRadius: 6,
-pointHoverRadius: 8,
-},
-
-{
-label: "Goal Weight",
-data: (results?.trend || emptyTrend).map(() =>
-  results
-    ? weightUnit === "kg"
-      ? Number(results.targetWeight)
-      : parseFloat((Number(results.targetWeight) * 2.20462).toFixed(1))
-    : 0
-),
-borderColor: "green",
-borderDash: [5,5],
-pointRadius: 0
-},
-
+  {
+    label: "Predicted Weight",
+    data: chartDays.map(day => {
+      const week = forecastIndexByDay.get(day);
+      return displayChartWeight(week === undefined ? undefined : results?.trend[week]);
+    }),
+    borderColor: "red",
+    backgroundColor: "red",
+    spanGaps: true,
+    tension: 0.4,
+    pointRadius: 4,
+    pointHoverRadius: 7,
+    pointHitRadius: 10,
+  },
+  {
+    label: "Scale readings",
+    data: chartDays.map(day => displayChartWeight(scaleByDay.get(day))),
+    borderColor: "#047857",
+    backgroundColor: "#047857",
+    spanGaps: true,
+    pointRadius: 4,
+  },
+  {
+    label: "Your check-ins",
+    data: chartDays.map(day => displayChartWeight(checkinByDay.get(day))),
+    borderColor: "#0ea5e9",
+    backgroundColor: "#0ea5e9",
+    showLine: false,
+    pointRadius: 5,
+  },
+  {
+    label: "Goal Weight",
+    data: chartDays.map(() => displayChartWeight(results ? Number(results.targetWeight) : undefined)),
+    borderColor: "green",
+    borderDash: [5, 5],
+    pointRadius: 0,
+  },
 ]
-
 }}
 
 />            <p className="text-sm text-gray-600 mt-3 text-center">

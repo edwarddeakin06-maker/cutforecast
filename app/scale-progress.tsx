@@ -1,20 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Line } from "react-chartjs-2";
 import dayjs from "dayjs";
 import Link from "next/link";
-import { dailyReadings, mergeReadings, parseReadings, recentAverage, type Reading } from "./scale-readings";
+import { mergeReadings, parseReadings, type Reading } from "./scale-readings";
 import { KG_PER_POUND } from "./forecast";
 
-type Targets = { calories: number; protein: number; fat: number; carbs: number; changed?: boolean };
 const storageKey = "cutforecast-scale-readings-v1";
 const inputClass = "rounded-lg border border-zinc-600 bg-zinc-950 px-3 py-2 text-sm text-white";
 const buttonClass = "rounded-lg bg-sky-400 px-4 py-2 text-sm font-bold text-zinc-950";
 
-export function ScaleProgress({ imperial, estimate }: {
+export function ScaleProgress({ imperial, onLoad, onSave }: {
   imperial: boolean;
-  estimate: (weight: number, bodyFat?: number) => Targets | null;
+  onLoad: (readings: Reading[]) => void;
+  onSave: (readings: Reading[]) => string;
 }) {
   const manualImport = useRef<HTMLDetailsElement>(null);
   const pasteAttempt = useRef(0);
@@ -23,16 +22,15 @@ export function ScaleProgress({ imperial, estimate }: {
   const [readings, setReadings] = useState<Reading[]>([]);
   const [text, setText] = useState("");
   const [message, setMessage] = useState("");
-  const [metric, setMetric] = useState<"weight" | "fat" | "muscle" | "water" | "bmi">("weight");
   const [confirmClear, setConfirmClear] = useState(false);
   const [review, setReview] = useState<ReturnType<typeof parseReadings> | null>(null);
 
   useEffect(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
-      if (Array.isArray(saved)) setReadings(saved);
+      if (Array.isArray(saved)) { setReadings(saved); onLoad(saved); }
     } catch { /* The import is usable when storage is blocked. */ }
-  }, []);
+  }, [onLoad]);
 
   useEffect(() => {
     if (!review) return;
@@ -74,19 +72,18 @@ export function ScaleProgress({ imperial, estimate }: {
   function acceptReadings() {
     if (!review) return;
     const { entries, skipped } = review;
-    const saved = save(mergeReadings(readings, entries));
+    const merged = mergeReadings(readings, entries);
+    const saved = save(merged);
+    const update = onSave(merged);
     setReview(null);
     setConfirmClear(false);
     setText("");
-    setMessage(`${entries.length} reading(s) imported.${skipped ? ` ${skipped} invalid record(s) skipped.` : ""}${saved ? "" : " Browser storage is unavailable. Keep your export."}`);
+    setMessage(`${entries.length} reading(s) imported. ${update}${skipped ? ` ${skipped} invalid record(s) skipped.` : ""}${saved ? "" : " Browser storage is unavailable. Keep your export."}`);
   }
 
   const latest = readings.at(-1);
-  const daily = dailyReadings(readings).slice(-90);
-  const average = recentAverage(readings, dayjs().format("YYYY-MM-DD"));
-  const targets = average ? estimate(average.weight, average.fat) : null;
   const weightUnit = imperial ? "lb" : "kg";
-  const toDisplay = (value: number, type: typeof metric) =>
+  const toDisplay = (value: number, type: "weight" | "muscle") =>
     imperial && (type === "weight" || type === "muscle") ? value / KG_PER_POUND : value;
   function measurementCards(item: Reading) {
     return [
@@ -97,13 +94,6 @@ export function ScaleProgress({ imperial, estimate }: {
       ["Body type", item.bodyType],
     ];
   }
-  const metrics = { weight: "Weight", fat: "Body fat", muscle: "Muscle mass", water: "Body water", bmi: "BMI" };
-  const unit = metric === "weight" || metric === "muscle" ? weightUnit : metric === "bmi" ? "" : "%";
-  const data = daily.map(item => {
-    const value = item[metric];
-    return value === undefined ? null : Math.round(toDisplay(value, metric) * 100) / 100;
-  });
-
   return (
     <section id="scale-progress" className="rounded-2xl border border-white/10 bg-zinc-900 p-5 sm:p-7">
       <h2 className="text-xl font-semibold">Scale progress</h2>
@@ -194,13 +184,8 @@ export function ScaleProgress({ imperial, estimate }: {
             <div>
               <p className="text-sm text-zinc-400">Latest scale reading</p>
               {latest.userName && <p className="text-lg font-semibold">{latest.userName}</p>}
-              <time dateTime={latest.date} className="text-sm text-zinc-300">{dayjs(latest.date).format("D MMM YYYY, HH:mm")}</time>
+              <time dateTime={latest.date} className="text-sm text-zinc-300">{dayjs(latest.date).format("D MMM YYYY, HH:mm")}</time><a href="#main-forecast" className="ml-3 text-sm text-sky-300 underline">View main graph</a>
             </div>
-            <label className="grid gap-1 text-xs text-zinc-300">Chart measurement
-              <select className={inputClass} value={metric} onChange={event => setMetric(event.target.value as typeof metric)}>
-                {Object.entries(metrics).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-              </select>
-            </label>
           </div>
           <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
             {measurementCards(latest).map(([label, value]) => (
@@ -211,33 +196,6 @@ export function ScaleProgress({ imperial, estimate }: {
             ))}
           </dl>
           {latest.bodyType && <p className="mt-2 text-xs text-zinc-400">Body type is the label supplied by INSMART for this reading.</p>}
-          {data.some(value => value !== null) ? (
-            <div className="mt-4 h-56">
-              <Line aria-label={`${metrics[metric]} history`} role="img" data={{
-                labels: daily.map(item => dayjs(item.date).format("D MMM YY")),
-                datasets: [{ label: metrics[metric], data, borderColor: "#7dd3fc", backgroundColor: "#7dd3fc", spanGaps: true, pointRadius: 2 }],
-              }} options={{
-                responsive: true, maintainAspectRatio: false,
-                plugins: { legend: { display: false }, tooltip: { callbacks: { label: context => `${context.parsed.y} ${unit}` } } },
-                scales: { x: { ticks: { color: "#a1a1aa", maxTicksLimit: 6 } }, y: { ticks: { color: "#d4d4d8" }, title: { display: Boolean(unit), text: unit, color: "#d4d4d8" } } },
-              }} />
-            </div>
-          ) : <p className="mt-5 text-sm text-zinc-400">Your imported readings don’t include {metrics[metric].toLowerCase()}.</p>}
-          <div className="mt-5 rounded-xl border border-sky-400/20 bg-sky-400/5 p-4">
-            <h3 className="font-semibold">Daily targets from your trend</h3>
-            {average && targets ? (
-              <>
-                <p className="mt-1 text-sm text-zinc-300">Based on {average.days} days of readings in the last seven days and the activity and pace in Your Stats. Your estimated average is {toDisplay(average.weight, "weight").toFixed(1)} {weightUnit}{average.fat === undefined ? "." : ` at ${average.fat.toFixed(1)}% body fat.`}</p>
-                <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {[[targets.calories, "kcal/day"], [targets.protein, "g protein"], [targets.fat, "g fat"], [targets.carbs, "g carbs"]].map(([value, label]) =>
-                    <div key={label}><dt className="text-xs text-zinc-400">{label}</dt><dd className="text-xl font-semibold">{value}</dd></div>
-                  )}
-                </dl>
-                {targets.changed && <p className="mt-2 text-xs text-zinc-400">The estimated deficit was limited to stay within the calculator’s supported range.</p>}
-              </>
-            ) : <p className="mt-2 text-sm text-zinc-300">{average ? "Complete the adult profile and a supported goal in Your Stats to estimate targets." : "Import readings from at least three different days within the last week to estimate targets."}</p>}
-            <p className="mt-2 text-xs text-zinc-400">Body-fat readings from a scale can vary with hydration. Estimates update here as you add readings.</p>
-          </div>
           <details className="mt-4 text-sm">
             <summary className="cursor-pointer text-zinc-300">Recent readings</summary>
             <ul className="mt-2 divide-y divide-zinc-700">
@@ -256,6 +214,7 @@ export function ScaleProgress({ imperial, estimate }: {
           <button type="button" className="mt-4 text-sm text-zinc-300 underline" onClick={() => {
             if (!confirmClear) return setConfirmClear(true);
             const saved = save([]);
+            onSave([]);
             setConfirmClear(false);
             setMessage(saved ? "Scale history cleared from this browser." : "Could not clear saved history. Check your browser storage settings.");
           }}>{confirmClear ? "Confirm clear scale history" : "Clear scale history"}</button>
