@@ -11,17 +11,32 @@ export type Reading = {
 
 export const READING_LIMIT = 4000;
 
-const datePattern = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d\d)(?::(\d\d))?)?$/;
-
 function normaliseDate(input: string) {
-  const parts = datePattern.exec(input.trim());
-  if (!parts) return null;
-  const [, y, m, d, hh = "0", mm = "0", ss = "0"] = parts;
-  const values = [y, m, d, hh, mm, ss].map(Number);
-  const [year, month, day, hour, minute, second] = values;
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const text = input.trim();
+  const yearFirst = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?/.exec(text);
+  const dayFirst = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/.exec(text);
+  const match = yearFirst ?? dayFirst;
+  if (!match) return null;
+  const [, first, second, third] = match;
+  const firstNumber = Number(first);
+  const secondNumber = Number(second);
+  const year = yearFirst ? firstNumber : Number(third) + (third.length === 2 ? 2000 : 0);
+  const month = yearFirst ? secondNumber : secondNumber > 12 ? firstNumber : secondNumber;
+  const day = yearFirst ? Number(third) : secondNumber > 12 ? secondNumber : firstNumber;
+  const tail = text.slice(match[0].length).trim();
+  const clock = /^(?:T|,\s*|at\s+)?(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(a\.?m\.?|p\.?m\.?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?$/i.exec(tail);
+  if (tail && !clock) return null;
+  const [, hh = "0", mm = "0", ss = "0", suffix] = clock ?? [];
+  let hour = Number(hh);
+  if (suffix) {
+    if (hour < 1 || hour > 12) return null;
+    hour = hour % 12 + (/^p/i.test(suffix) ? 12 : 0);
+  }
+  const minute = Number(mm);
+  const secondValue = Number(ss);
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, secondValue));
   if (year < 1980 || date.getUTCFullYear() !== year || date.getUTCMonth() + 1 !== month ||
-      date.getUTCDate() !== day || hour > 23 || minute > 59 || second > 59) return null;
+      date.getUTCDate() !== day || hour > 23 || minute > 59 || secondValue > 59) return null;
   return date.toISOString().slice(0, 19);
 }
 
@@ -36,7 +51,12 @@ function measurement(dateText: string, weightText: string, unit: string, fat?: s
   const date = normaliseDate(dateText);
   const multiplier = /\b(?:lb|lbs|pounds?)\b/i.test(weightText.replace(/(\d)(lb|st)\b/i, "$1 $2")) || unit === "lb" ? KG_PER_POUND :
     /\bst\b/i.test(weightText.replace(/(\d)st\b/i, "$1 st")) || unit === "st" ? KG_PER_POUND * 14 : 1;
-  const weight = valueInRange(weightText, 20, 350, multiplier);
+  const splitImperial = /^(\d+)\s*(?:st(?:one)?s?\.?|st:)\s*(\d+(?:[.,]\d+)?)\s*(?:lbs?\.?|pounds?)\b/i.exec(weightText.trim());
+  const combinedKg = splitImperial
+    ? (Number(splitImperial[1]) * 14 + Number(splitImperial[2].replace(",", "."))) * KG_PER_POUND
+    : null;
+  const weight = combinedKg === null ? valueInRange(weightText, 20, 350, multiplier)
+    : combinedKg >= 20 && combinedKg <= 350 ? Math.round(combinedKg * 100) / 100 : undefined;
   if (!date || weight === undefined) return null;
   const muscleMultiplier = /lbs?/i.test(muscle ?? "") ? KG_PER_POUND : 1;
   return {
@@ -93,22 +113,49 @@ function shortcutReadings(lines: string[]) {
 
 /** Parse a labelled INSMART text export or a CSV/TSV with readable column names. */
 export function parseReadings(text: string) {
-  const cleanText = text.replace(/[\u200B\u200E\u200F\uFEFF]/g, "").replace(/\r\n?|\u2028|\u2029/g, "\n")
+  const cleanText = text.normalize("NFKC").replace(/[\u200B\u200E\u200F\uFEFF]/g, "").replace(/\r\n?|\u2028|\u2029/g, "\n")
     .replace(/^[ \t]*(?:>[ \t]*)+/gm, "").replaceAll("：", ":");
   const lines = cleanText.split("\n");
   if (lines.some(line => /^\s*[WF]\|/.test(line))) return shortcutReadings(lines);
   const entries: Reading[] = [];
   let skipped = 0;
 
-  if (lines.some(line => /^\s*(date|time)\s*:/i.test(line))) {
-    const chunks = cleanText.split(/(?:^|\r?\n)(?=\s*(?:date|time)\s*:)/i);
-    for (const chunk of chunks) {
-      const fields = new Map(Array.from(chunk.matchAll(/^\s*([^:\r\n]+):[ \t]*(.+)$/gm), match => [match[1].trim().toLowerCase(), match[2].trim()]));
-      if (!fields.has("date") && !fields.has("time")) continue;
-      const entry = measurement(fields.get("date") ?? fields.get("time") ?? "", fields.get("weight") ?? "", "",
-        fields.get("fat rate") ?? fields.get("body fat"), fields.get("muscle mass"), fields.get("body water"), fields.get("bmi"));
+  const labels = /(?:^|[\s;])((?:measurement\s+)?date(?:\s*(?:and|&|\/)\s*time)?|measurement\s+time|time|(?:body\s+)?weight(?:\s*\((?:kg|lbs?|st)\))?|fat\s+rate|body\s+fat(?:\s+(?:rate|percentage)|\s*%)?|muscle\s+mass|body\s+water|BMI|user\s*name|visceral\s+fat|bone\s+mass|BMR|protein|standard\s+weight|lean\s+body\s+mass|body\s+type|subcutaneous\s+fat|obesity\s+levels?)\s*:/gi;
+  const fields = Array.from(cleanText.matchAll(labels));
+  if (fields.some(field => /^(?:measurement\s+)?(?:date|time)\b/i.test(field[1]))) {
+    let record = new Map<string, string>();
+    let weightUnit = "";
+    function appendRecord() {
+      if (!record.has("date") && !record.has("weight")) return;
+      const entry = measurement(record.get("date") ?? "", record.get("weight") ?? "", weightUnit,
+        record.get("fat"), record.get("muscle mass"), record.get("body water"), record.get("bmi"));
       if (entry) entries.push(entry); else skipped++;
+      record = new Map();
+      weightUnit = "";
     }
+    for (const [index, field] of fields.entries()) {
+      const value = cleanText.slice(field.index + field[0].length, fields[index + 1]?.index ?? cleanText.length)
+        .trim().split("\n")[0].replace(/[;,]\s*$/, "").trim();
+      const key = field[1].toLowerCase().trim().replace(/\s+/g, " ");
+      if (key === "username" || key === "user name") {
+        appendRecord();
+      } else if (/^(?:measurement )?(?:date|time)\b/.test(key)) {
+        if (/^(?:measurement )?time$/.test(key) && record.has("date") && /^\d{1,2}:\d{2}/.test(value)) {
+          record.set("date", record.get("date") + " " + value);
+        } else {
+          if (record.has("date")) appendRecord();
+          record.set("date", value);
+        }
+      } else if (/^(?:body )?weight\b/.test(key)) {
+        record.set("weight", value);
+        weightUnit = /\(lbs?\)/.test(key) ? "lb" : /\(st\)/.test(key) ? "st" : "";
+      } else if (/^(?:fat rate|body fat)/.test(key)) {
+        record.set("fat", value);
+      } else {
+        record.set(key, value);
+      }
+    }
+    appendRecord();
   } else {
     const header = lines.findIndex(line => /date|time/i.test(line) && /weight/i.test(line));
     if (header < 0) return {entries, skipped};
