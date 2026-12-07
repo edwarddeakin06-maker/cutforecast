@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Line } from "react-chartjs-2";
 import dayjs from "dayjs";
+import Link from "next/link";
 import { dailyReadings, mergeReadings, parseReadings, recentAverage, type Reading } from "./scale-readings";
 import { KG_PER_POUND } from "./forecast";
 
@@ -20,6 +21,7 @@ export function ScaleProgress({ imperial, estimate }: {
   const [message, setMessage] = useState("");
   const [metric, setMetric] = useState<"weight" | "fat" | "muscle" | "water" | "bmi">("weight");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [review, setReview] = useState<ReturnType<typeof parseReadings> | null>(null);
 
   useEffect(() => {
     try {
@@ -38,7 +40,9 @@ export function ScaleProgress({ imperial, estimate }: {
     }
   }
 
-  function importText(input: string) {
+  function previewText(input: string) {
+    setReview(null);
+    setMessage("");
     if (input.length > 2_000_000) {
       setMessage("Choose a smaller text or CSV export (up to 2 MB).");
       return;
@@ -48,7 +52,14 @@ export function ScaleProgress({ imperial, estimate }: {
       setMessage("No readings found. Paste the INSMART text export, or use a CSV with Date and Weight columns. Dates should use YYYY-MM-DD.");
       return;
     }
+    setReview({ entries: mergeReadings([], entries), skipped });
+  }
+
+  function acceptReadings() {
+    if (!review) return;
+    const { entries, skipped } = review;
     const saved = save(mergeReadings(readings, entries));
+    setReview(null);
     setConfirmClear(false);
     setText("");
     setMessage(`${entries.length} reading(s) imported.${skipped ? ` ${skipped} invalid record(s) skipped.` : ""}${saved ? "" : " Browser storage is unavailable. Keep your export."}`);
@@ -72,24 +83,46 @@ export function ScaleProgress({ imperial, estimate }: {
     <section id="scale-progress" className="rounded-2xl border border-white/10 bg-zinc-900 p-5 sm:p-7">
       <h2 className="text-xl font-semibold">Scale progress</h2>
       <p className="mt-2 max-w-2xl text-sm text-zinc-300">In INSMART Health, open Curve, share your history as text, and paste it below. You can also import a CSV saved from Excel. Import one person’s history at a time. The export is processed in your browser.</p>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button type="button" className={buttonClass} onClick={async () => {
+          try { previewText(await navigator.clipboard.readText()); }
+          catch { setMessage("Open manual import and use the Paste menu in the text box."); }
+        }}>Review copied readings</button>
+        <Link href="/iphone-scale-setup" className="text-sm text-sky-300 underline">Set up iPhone handoff</Link>
+      </div>
       <details className="mt-4 rounded-xl border border-zinc-700 p-3">
         <summary className="cursor-pointer font-semibold">Import scale readings</summary>
         <label className="mt-4 block text-sm font-medium" htmlFor="scale-text">INSMART export text</label>
         <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} />
         <div className="mt-3 flex flex-wrap items-center gap-3">
-          <button type="button" className={buttonClass} disabled={!text.trim()} onClick={() => importText(text)}>Import pasted readings</button>
+          <button type="button" className={buttonClass} disabled={!text.trim()} onClick={() => previewText(text)}>Preview readings</button>
           <label className="text-sm text-zinc-300">Import a text or CSV file
             <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" className="mt-1 block max-w-full text-xs" onChange={async event => {
               const file = event.target.files?.[0];
               event.target.value = "";
               if (!file) return;
               if (file.size > 2_000_000) return setMessage("Choose a smaller text or CSV export (up to 2 MB).");
-              try { importText(await file.text()); }
+              try { previewText(await file.text()); }
               catch { setMessage("This file could not be read. Try pasting its text instead."); }
             }} />
           </label>
         </div>
       </details>
+      {review && (
+        <div className="mt-4 rounded-xl border border-sky-400/35 p-4" aria-label="Review scale readings">
+          <h3 className="font-semibold">Use these readings?</h3>
+          <p className="mt-1 text-sm text-zinc-300">{review.entries.length} measurement(s) ready. Latest: {review.entries.at(-1)?.date.slice(0, 10)}.
+            {review.skipped ? " " + review.skipped + " invalid record(s) skipped." : ""}
+          </p>
+          <ul className="mt-2 text-sm text-zinc-300">
+            {review.entries.slice(-3).reverse().map(item => <li key={item.date}>{item.date.slice(0, 10)} · {toDisplay(item.weight, "weight").toFixed(1)} {weightUnit}{item.fat != null ? " · " + item.fat + "% body fat" : ""}</li>)}
+          </ul>
+          <div className="mt-3 flex gap-3">
+            <button type="button" className={buttonClass} onClick={acceptReadings}>Use readings</button>
+            <button type="button" className="text-sm underline" onClick={() => setReview(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
       {message && <p role="status" className="mt-3 text-sm text-sky-200">{message}</p>}
       {latest && (
         <>

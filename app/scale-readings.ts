@@ -48,9 +48,53 @@ function measurement(dateText: string, weightText: string, unit: string, fat?: s
   };
 }
 
+function shortcutReadings(lines: string[]) {
+  const entries: Reading[] = [];
+  const fats: { date: string; value: number }[] = [];
+  let skipped = 0;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const [kind, rawDate = "", text = ""] = line.trim().split("|");
+    const date = normaliseDate(rawDate);
+    if (date && kind === "W" && /(?:kg|lbs?|st)\s*$/i.test(text)) {
+      const entry = measurement(rawDate, text, "");
+      if (entry) { entries.push(entry); continue; }
+    }
+    if (date && kind === "F") {
+      const number = Number(text.trim().replace(",", ".").replace(/%$/, ""));
+      const value = !text.includes("%") && number > 0 && number < 1 ? number * 100 : number;
+      if (Number.isFinite(value) && value >= 1 && value <= 80) {
+        fats.push({ date, value: Math.round(value * 100) / 100 });
+        continue;
+      }
+    }
+    skipped++;
+  }
+
+  const byDay = new Map<string, { date: string; value: number }[]>();
+  for (const fat of fats) {
+    const day = fat.date.slice(0, 10);
+    const group = byDay.get(day) ?? [];
+    group.push(fat);
+    byDay.set(day, group);
+  }
+  for (const entry of entries) {
+    let difference = 15 * 60 * 1000 + 1;
+    for (const fat of byDay.get(entry.date.slice(0, 10)) ?? []) {
+      const delta = Math.abs(Date.parse(entry.date + "Z") - Date.parse(fat.date + "Z"));
+      if (delta < difference) {
+        entry.fat = fat.value;
+        difference = delta;
+      }
+    }
+  }
+  return { entries, skipped };
+}
+
 /** Parse a labelled INSMART text export or a CSV/TSV with readable column names. */
 export function parseReadings(text: string) {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (lines.some(line => /^\s*[WF]\|/.test(line))) return shortcutReadings(lines);
   const entries: Reading[] = [];
   let skipped = 0;
 
