@@ -17,6 +17,7 @@ import {
   type Plugin,
 } from "chart.js";
 import dayjs from "dayjs";
+import { ScaleProgress } from "./scale-progress";
 import { estimateMaintenance, forecastMilestones, generateTrend, KG_PER_POUND, MAX_FORECAST_WEEKS, MIN_FORECAST_CALORIES, validateTarget } from "./forecast";
 
 ChartJS.register(
@@ -208,6 +209,33 @@ export default function Home({ embedded = false, goalAmountKg }: { embedded?: bo
 
   const trackEvent = (eventName: string, parameters?: Record<string, string | number | boolean>) => {
     (window as AnalyticsWindow).gtag?.("event", eventName, parameters);
+  };
+
+  const estimateScaleTargets = (latestWeight: number, latestFat?: number) => {
+    const heightCm = heightUnit === "ft" ? (Number(heightFt) * 12 + Number(heightIn)) * 2.54 : Number(height);
+    const ageYears = Number(age);
+    const days = Number(trainingDays);
+    const bodyFatPercent = latestFat ?? Number(bodyFat);
+    const proposedFat = Number(targetBodyFat);
+    if (latestWeight < 35 || latestWeight > 350 || heightCm < 120 || heightCm > 240 ||
+        ageYears < 18 || ageYears > 100 || !["male", "female"].includes(sex) ||
+        !trainingDays.trim() || !Number.isInteger(days) || days < 0 || days > 7 ||
+        bodyFatPercent < 3 || bodyFatPercent > 70 || !targetBodyFat.trim() || !Number.isFinite(proposedFat) ||
+        proposedFat >= bodyFatPercent) return null;
+    const lean = latestWeight * (1 - bodyFatPercent / 100);
+    const fixedTarget = results ? Number(results.targetWeight) : lean / (1 - proposedFat / 100);
+    const impliedFat = 100 * (fixedTarget - lean) / fixedTarget;
+    if (validateTarget(latestWeight, fixedTarget, heightCm, impliedFat, sex)) return null;
+    const steps = stepTarget ?? (goalSpeed === "slow" ? 7000 : goalSpeed === "aggressive" ? 11000 : 9000);
+    const preferredDeficit = dailyDeficitValue ?? (goalSpeed === "slow" ? 300 : goalSpeed === "aggressive" ? 700 : 500);
+    const maintenance = estimateMaintenance(latestWeight, heightCm, ageYears, sex, days, steps, extraExerciseCalories);
+    const deficit = Math.floor(Math.min(preferredDeficit, maintenance - MIN_FORECAST_CALORIES, latestWeight * 11));
+    if (!Number.isFinite(deficit) || deficit <= 0) return null;
+    const calories = maintenance - deficit;
+    const fat = Math.min(Math.max(40, Math.round(latestWeight * 0.6)), Math.floor(calories * 0.35 / 9));
+    const protein = Math.min(Math.round(lean * 2.2), Math.floor((calories - fat * 9) / 4));
+    const carbs = Math.floor((calories - fat * 9 - protein * 4) / 4);
+    return { calories, protein, fat, carbs, changed: deficit < preferredDeficit };
   };
 
   const calculate = () => {
@@ -798,6 +826,7 @@ const applyScenario = () => {
             <Link href="/body-fat-calculator" className="transition hover:text-emerald-300">Body fat calculator</Link>
             <Link href="/calorie-deficit-calculator" className="transition hover:text-emerald-300">Calorie deficit</Link>
             <Link href="/how-long-to-lose-weight" className="transition hover:text-emerald-300">Weight-loss timeline</Link>
+          {!embedded && <a href="#scale-progress" className="rounded-full border border-sky-400/30 px-3 py-1.5 text-sm font-semibold text-sky-200">Scale progress</a>}
           </nav>
           <div className="flex flex-wrap items-center justify-center gap-3 text-xs">
             <span className="rounded-full bg-zinc-900/80 px-3 py-1.5 text-zinc-400">{authUser ? "Plan syncing securely across your devices" : "Your plan saves automatically on this device"}</span>
@@ -1279,6 +1308,8 @@ Apply scenario
 })}
         </div>
         )}
+
+        {!embedded && <ScaleProgress imperial={weightUnit !== "kg"} estimate={estimateScaleTargets} />}
 
         {/* 🔥 GRAPH (always visible) */}
         <div className="bg-white text-black p-5 sm:p-7 rounded-2xl w-full shadow-2xl shadow-black/30">

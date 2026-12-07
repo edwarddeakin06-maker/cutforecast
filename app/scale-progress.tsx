@@ -1,0 +1,160 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Line } from "react-chartjs-2";
+import dayjs from "dayjs";
+import { dailyReadings, mergeReadings, parseReadings, recentAverage, type Reading } from "./scale-readings";
+import { KG_PER_POUND } from "./forecast";
+
+type Targets = { calories: number; protein: number; fat: number; carbs: number; changed?: boolean };
+const storageKey = "cutforecast-scale-readings-v1";
+const inputClass = "rounded-lg border border-zinc-600 bg-zinc-950 px-3 py-2 text-sm text-white";
+const buttonClass = "rounded-lg bg-sky-400 px-4 py-2 text-sm font-bold text-zinc-950";
+
+export function ScaleProgress({ imperial, estimate }: {
+  imperial: boolean;
+  estimate: (weight: number, bodyFat?: number) => Targets | null;
+}) {
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [text, setText] = useState("");
+  const [message, setMessage] = useState("");
+  const [metric, setMetric] = useState<"weight" | "fat" | "muscle" | "water" | "bmi">("weight");
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+      if (Array.isArray(saved)) setReadings(saved);
+    } catch { /* The import is usable when storage is blocked. */ }
+  }, []);
+
+  function save(items: Reading[]) {
+    setReadings(items);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(items));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function importText(input: string) {
+    if (input.length > 2_000_000) {
+      setMessage("Choose a smaller text or CSV export (up to 2 MB).");
+      return;
+    }
+    const { entries, skipped } = parseReadings(input);
+    if (!entries.length) {
+      setMessage("No readings found. Paste the INSMART text export, or use a CSV with Date and Weight columns. Dates should use YYYY-MM-DD.");
+      return;
+    }
+    const saved = save(mergeReadings(readings, entries));
+    setConfirmClear(false);
+    setText("");
+    setMessage(`${entries.length} reading(s) imported.${skipped ? ` ${skipped} invalid record(s) skipped.` : ""}${saved ? "" : " Browser storage is unavailable. Keep your export."}`);
+  }
+
+  const latest = readings.at(-1);
+  const daily = dailyReadings(readings).slice(-90);
+  const average = recentAverage(readings, dayjs().format("YYYY-MM-DD"));
+  const targets = average ? estimate(average.weight, average.fat) : null;
+  const weightUnit = imperial ? "lb" : "kg";
+  const toDisplay = (value: number, type: typeof metric) =>
+    imperial && (type === "weight" || type === "muscle") ? value / KG_PER_POUND : value;
+  const metrics = { weight: "Weight", fat: "Body fat", muscle: "Muscle mass", water: "Body water", bmi: "BMI" };
+  const unit = metric === "weight" || metric === "muscle" ? weightUnit : metric === "bmi" ? "" : "%";
+  const data = daily.map(item => {
+    const value = item[metric];
+    return value === undefined ? null : Math.round(toDisplay(value, metric) * 100) / 100;
+  });
+
+  return (
+    <section id="scale-progress" className="rounded-2xl border border-white/10 bg-zinc-900 p-5 sm:p-7">
+      <h2 className="text-xl font-semibold">Scale progress</h2>
+      <p className="mt-2 max-w-2xl text-sm text-zinc-300">In INSMART Health, open Curve, share your history as text, and paste it below. You can also import a CSV saved from Excel. Import one person’s history at a time. The export is processed in your browser.</p>
+      <details className="mt-4 rounded-xl border border-zinc-700 p-3">
+        <summary className="cursor-pointer font-semibold">Import scale readings</summary>
+        <label className="mt-4 block text-sm font-medium" htmlFor="scale-text">INSMART export text</label>
+        <textarea id="scale-text" rows={4} maxLength={2000000} className={`${inputClass} mt-2 w-full`} value={text} onChange={event => setText(event.target.value)} />
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button type="button" className={buttonClass} disabled={!text.trim()} onClick={() => importText(text)}>Import pasted readings</button>
+          <label className="text-sm text-zinc-300">Import a text or CSV file
+            <input type="file" accept=".txt,.csv,.tsv,text/plain,text/csv" className="mt-1 block max-w-full text-xs" onChange={async event => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              if (file.size > 2_000_000) return setMessage("Choose a smaller text or CSV export (up to 2 MB).");
+              try { importText(await file.text()); }
+              catch { setMessage("This file could not be read. Try pasting its text instead."); }
+            }} />
+          </label>
+        </div>
+      </details>
+      {message && <p role="status" className="mt-3 text-sm text-sky-200">{message}</p>}
+      {latest && (
+        <>
+          <div className="mt-5 flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <p className="text-sm text-zinc-400">Latest reading · {latest.date.slice(0, 10)}</p>
+              <p className="text-lg font-semibold">{toDisplay(latest.weight, "weight").toFixed(1)} {weightUnit}{latest.fat !== undefined && ` · ${latest.fat}% body fat`}</p>
+            </div>
+            <label className="grid gap-1 text-xs text-zinc-300">Chart measurement
+              <select className={inputClass} value={metric} onChange={event => setMetric(event.target.value as typeof metric)}>
+                {Object.entries(metrics).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select>
+            </label>
+          </div>
+          {data.some(value => value !== null) ? (
+            <div className="mt-4 h-56">
+              <Line aria-label={`${metrics[metric]} history`} role="img" data={{
+                labels: daily.map(item => dayjs(item.date).format("D MMM YY")),
+                datasets: [{ label: metrics[metric], data, borderColor: "#7dd3fc", backgroundColor: "#7dd3fc", spanGaps: true, pointRadius: 2 }],
+              }} options={{
+                responsive: true, maintainAspectRatio: false,
+                plugins: { legend: { display: false }, tooltip: { callbacks: { label: context => `${context.parsed.y} ${unit}` } } },
+                scales: { x: { ticks: { color: "#a1a1aa", maxTicksLimit: 6 } }, y: { ticks: { color: "#d4d4d8" }, title: { display: Boolean(unit), text: unit, color: "#d4d4d8" } } },
+              }} />
+            </div>
+          ) : <p className="mt-5 text-sm text-zinc-400">Your imported readings don’t include {metrics[metric].toLowerCase()}.</p>}
+          <div className="mt-5 rounded-xl border border-sky-400/20 bg-sky-400/5 p-4">
+            <h3 className="font-semibold">Daily targets from your trend</h3>
+            {average && targets ? (
+              <>
+                <p className="mt-1 text-sm text-zinc-300">Based on {average.days} days of readings in the last seven days and the activity and pace in Your Stats. Your estimated average is {toDisplay(average.weight, "weight").toFixed(1)} {weightUnit}{average.fat === undefined ? "." : ` at ${average.fat.toFixed(1)}% body fat.`}</p>
+                <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {[[targets.calories, "kcal/day"], [targets.protein, "g protein"], [targets.fat, "g fat"], [targets.carbs, "g carbs"]].map(([value, label]) =>
+                    <div key={label}><dt className="text-xs text-zinc-400">{label}</dt><dd className="text-xl font-semibold">{value}</dd></div>
+                  )}
+                </dl>
+                {targets.changed && <p className="mt-2 text-xs text-zinc-400">The estimated deficit was limited to stay within the calculator’s supported range.</p>}
+              </>
+            ) : <p className="mt-2 text-sm text-zinc-300">{average ? "Complete the adult profile and a supported goal in Your Stats to estimate targets." : "Import readings from at least three different days within the last week to estimate targets."}</p>}
+            <p className="mt-2 text-xs text-zinc-400">Body-fat readings from a scale can vary with hydration. Estimates update here as you add readings.</p>
+          </div>
+          <details className="mt-4 text-sm">
+            <summary className="cursor-pointer text-zinc-300">Recent readings</summary>
+            <ul className="mt-2 divide-y divide-zinc-700">
+              {readings.slice(-12).reverse().map(item => (
+                <li key={item.date} className="py-2 text-zinc-300">
+                  <time dateTime={item.date}>{item.date.replace("T", " ")}</time>
+                  {" · "}{toDisplay(item.weight, "weight").toFixed(1)} {weightUnit}
+                  {item.fat !== undefined && ` · body fat ${item.fat}%`}
+                  {item.muscle !== undefined && ` · muscle ${toDisplay(item.muscle, "muscle").toFixed(1)} ${weightUnit}`}
+                  {item.water !== undefined && ` · water ${item.water}%`}
+                  {item.bmi !== undefined && ` · BMI ${item.bmi}`}
+                </li>
+              ))}
+            </ul>
+          </details>
+          <button type="button" className="mt-4 text-sm text-zinc-300 underline" onClick={() => {
+            if (!confirmClear) return setConfirmClear(true);
+            const saved = save([]);
+            setConfirmClear(false);
+            setMessage(saved ? "Scale history cleared from this browser." : "Could not clear saved history. Check your browser storage settings.");
+          }}>{confirmClear ? "Confirm clear scale history" : "Clear scale history"}</button>
+          {confirmClear && <button type="button" className="ml-4 text-sm underline" onClick={() => setConfirmClear(false)}>Cancel</button>}
+        </>
+      )}
+    </section>
+  );
+}
